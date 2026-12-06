@@ -107,6 +107,12 @@ fn process_line(core: &mut Core, writer: &FrameWriter, line: &str) -> Flow {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 handle_rest(core, method, path, &query, &body)
             }));
+            // stderr is the audit channel (fd1 is NUL; all protocol frames go
+            // through the private fd). One line per request, with the outcome.
+            match &result {
+                Ok((status, _)) => eprintln!("[direct] rest {method} {path} -> {status}"),
+                Err(_) => eprintln!("[direct] rest {method} {path} -> 500 (panic)"),
+            }
             match result {
                 Ok((status, reply_body)) => {
                     drain_events(core, writer);

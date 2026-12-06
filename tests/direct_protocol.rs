@@ -4,7 +4,7 @@
 //! hello handshake → server.connected → rest/rest_reply id correlation → bad
 //! frame resilience → clean quit.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 
 #[test]
@@ -82,6 +82,59 @@ fn handshake_bootstrap_and_quit() {
     writeln!(stdin, "{{\"kind\":\"quit\"}}").unwrap();
     let status = child.wait().unwrap();
     assert!(status.success());
+}
+
+#[test]
+fn rest_requests_logged_to_stderr() {
+    // Operators must be able to audit which endpoints the TUI actually called
+    // via the stderr log (→ TRACE32_LOG_DIR/direct.log under the TUI). stderr
+    // must not carry protocol frames.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_trace32-agent"))
+        .arg("--direct")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+
+    // Consume hello + server.connected.
+    let mut line = String::new();
+    for _ in 0..2 {
+        line.clear();
+        out.read_line(&mut line).unwrap();
+    }
+
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({"kind":"rest","id":9,"method":"GET","path":"/config/providers","query":{},"body":{}})
+    )
+    .unwrap();
+    loop {
+        line.clear();
+        out.read_line(&mut line).unwrap();
+        let f: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        if f["kind"] == "rest_reply" && f["id"] == 9 {
+            assert_eq!(f["status"], 200);
+            break;
+        }
+    }
+
+    // Drain stderr and expect the request line (child must exit first so the
+    // pipe reaches EOF).
+    writeln!(stdin, "{{\"kind\":\"quit\"}}").unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success());
+    let mut stderr_text = String::new();
+    let _ = err.read_to_string(&mut stderr_text);
+
+    assert!(
+        stderr_text.contains("rest GET /config/providers"),
+        "stderr should log the rest request, got: {stderr_text}"
+    );
 }
 
 #[test]

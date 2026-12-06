@@ -51,6 +51,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 **唯一需要适配的点**：`packages/opencode/src/cli/tui/direct.ts` 的 `createDirectTransport()` 里，后端进程是 `spawn(T32_PYTHON ?? "python", ["-m", T32_DIRECT_MODULE ?? "sudo.vector.trace32.direct"], ...)`。本项目后端是 **Rust 二进制**而非 Python 模块，需要把这一行改成 spawn 我们的 Rust 后端可执行文件（例如 `spawn(T32_BACKEND_BIN ?? "trace32-agent", ["--direct"], { cwd, stdio: ["pipe","pipe","pipe"] })`，保留 stderr→`TRACE32_LOG_DIR/direct.log`、`windowsHide`）。**除这行 spawn 外，`direct.ts` 的其余逻辑（hello 超时、rest 关联表、内存 fetch、事件缓冲）逐字不动**——NDJSON 线协议由后端保持字节兼容。
 
 > vendored 源码里**其余 UI 一律不改**。若确需改面板（如参考 README 提到的去掉 LSP 侧栏块），改动落 `packages/tui/src` 对应组件，并在此文件记录原因。
+>
+> 已记录的本仓内偏离（相对 vendored 基线，即参考项目 vector-ai/trace32-agent 的副本）：
+> - `packages/tui/src/routes/home.tsx`：首页 3 个示例提示词本地化为 TRACE32 调试场景（"Where did the firmware crash?" 等），便于演示冒烟。
+> - `packages/opencode/src/cli/tui/direct.ts`：唯一适配点（spawn Rust 后端）之外，其余逻辑与参考一致；本仓副本另有少量注释本地化。品牌（`brand.ts` 的 SudoDebugger 0.1.0）为参考项目自带，逐字继承，未改。
 
 **运行方式**：
 
@@ -77,6 +81,7 @@ TUI 侧 `direct.ts` 只认一条 NDJSON 管道；Rust 后端必须实现 `direct
 **硬性约束**（照抄参考实现，缺一即出错）：
 
 - **stdout 只能写协议帧**。LLM SDK / 任何库的 `print` 落到 stdout 都会打乱帧流。启动第一件事把 **fd1 重定向到 NUL**，只保留一个私有 fd 写帧（参考 `_redirect_stdout`：`dup(1)` → `dup2(devnull,1)`，所有协议写走私有 fd + 一把锁）。Rust 对应 `libc::dup` / `dup2`。
+- **stderr 是审计通道**：每条 `rest` 帧处理后写一行 `[direct] rest {METHOD} {path} -> {status}` 到 stderr（TUI 侧接到 `TRACE32_LOG_DIR/direct.log`，不影响渲染），排查 TUI 实际请求过哪些端点全靠它；不写协议帧。
 - **stdin 逐行 UTF-8 解码**：Windows 中文系统文本层按 GBK 解码会把「寄存器」解成乱码，坏字节变孤立 surrogate 再编码会崩。用原始读 + 强制 UTF-8（坏字节以 U+FFFD 顶替，不抛异常、不断帧流）。
 - **坏帧忽略、单帧异常隔离**：一条命令帧抛错不能杀死后端；带 `id` 的 rest 帧仍回 `status:500`（TUI 侧在等应答，不回就挂到超时）。
 - **REST 形状红线**（TUI SDK 信任 200 响应体）：`/config/providers`、`/provider`、`/agent`、`/config` **必须**返回 200 的合法 v1 形状（bootstrap 用 `throwOnError` 调它们，任一非 2xx 直接致命退出）；**未实现的路由宁可 404 也不要回 200 空对象**——404 时 SDK 结果无 `data` 键、TUI 可选链安全短路，而 200 + 非数组会让 `findLast` 在真值对象上抛 `TypeError` 杀死整个 TUI。`/experimental/capabilities`、`/experimental/console` 例外（TUI 侧有 catch，404/缺省均可）。
