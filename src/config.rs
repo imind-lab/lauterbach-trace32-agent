@@ -26,6 +26,19 @@ pub struct Config {
     pub t32sys: PathBuf,
     pub hints: Option<PathBuf>,
     pub log_dir: Option<PathBuf>,
+    pub model: Option<String>,
+    pub model_provider: String,
+    pub openai_base_url: String,
+    pub openai_api_key: String,
+    pub servers: PathBuf,
+}
+
+impl Config {
+    /// True when `TRACE32_MODEL` is set and non-empty (M3: agent turn / prompt
+    /// guide branch).
+    pub fn model_configured(&self) -> bool {
+        self.model.as_deref().is_some_and(|s| !s.is_empty())
+    }
 }
 
 enum Src {
@@ -56,6 +69,11 @@ fn config_key(env_key: &str) -> Option<&'static str> {
         "T32SYS" => Some("t32sys"),
         "T32_HINTS" => Some("hints"),
         "TRACE32_LOG_DIR" => Some("log_dir"),
+        "TRACE32_MODEL" => Some("model"),
+        "TRACE32_MODEL_PROVIDER" => Some("model_provider"),
+        "TRACE32_OPENAI_BASE_URL" => Some("openai_base_url"),
+        "TRACE32_OPENAI_API_KEY" => Some("openai_api_key"),
+        "T32_SERVERS" => Some("servers"),
         _ => None,
     }
 }
@@ -207,6 +225,21 @@ pub fn load(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
 
+    let model = resolver.string("TRACE32_MODEL").filter(|s| !s.is_empty());
+    let model_provider = resolver
+        .string("TRACE32_MODEL_PROVIDER")
+        .unwrap_or_else(|| "openai".into());
+    let openai_base_url = resolver
+        .string("TRACE32_OPENAI_BASE_URL")
+        .unwrap_or_else(|| "http://localhost:8000/v1".into());
+    let openai_api_key = resolver
+        .string("TRACE32_OPENAI_API_KEY")
+        .unwrap_or_else(|| "local".into());
+    let servers = resolver
+        .string("T32_SERVERS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cwd.join("mcpServers.json"));
+
     Ok(Config {
         profile,
         regions,
@@ -216,6 +249,11 @@ pub fn load(
         t32sys,
         hints,
         log_dir,
+        model,
+        model_provider,
+        openai_base_url,
+        openai_api_key,
+        servers,
     })
 }
 
@@ -271,6 +309,28 @@ mod tests {
             )
             .is_err()
         );
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn model_keys_resolve_and_default() {
+        let tmp = std::env::temp_dir().join(format!("cfg4_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let env = |k: &str| match k {
+            "TRACE32_MODEL" => Some("Qwen3.5-4B-MLX-4bit".into()),
+            "TRACE32_MODEL_PROVIDER" => Some("openai".into()),
+            _ => None,
+        };
+        let c = load(&env, &tmp, &tmp).unwrap();
+        assert_eq!(c.model.as_deref(), Some("Qwen3.5-4B-MLX-4bit"));
+        assert_eq!(c.model_provider, "openai");
+        assert!(c.model_configured());
+        let c2 = load(&|_| None, &tmp, &tmp).unwrap();
+        assert!(!c2.model_configured());
+        assert_eq!(c2.model_provider, "openai"); // 缺省
+        assert_eq!(c2.openai_base_url, "http://localhost:8000/v1"); // 缺省
+        assert_eq!(c2.openai_api_key, "local"); // 缺省
+        assert_eq!(c2.servers, tmp.join("mcpServers.json")); // T32_SERVERS 缺省
         std::fs::remove_dir_all(&tmp).ok();
     }
 }

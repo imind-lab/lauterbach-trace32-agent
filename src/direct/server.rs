@@ -156,7 +156,20 @@ pub async fn run_server() -> i32 {
         }
     }
     let writer = FrameWriter { fd: proto_fd };
-    let mut core = Core::new();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    // `std::env::home_dir` is deprecated; HOME is the unix equivalent used by
+    // the config precedence chain (`~/.trace32-agent/config.json`).
+    let home = std::env::var("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| cwd.clone());
+    let settings = match crate::config::load(&|k| std::env::var(k).ok(), &cwd, &home) {
+        Ok(s) => s,
+        Err(msg) => {
+            eprintln!("[direct] config load failed: {msg}");
+            return 2;
+        }
+    };
+    let mut core = Core::new(settings);
 
     // Handshake (FR-8.2): hello → server.connected → session replay.
     writer.write(&json!({ "kind": "hello", "version": "2" }));

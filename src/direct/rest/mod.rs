@@ -16,8 +16,9 @@ use serde_json::{Value, json};
 
 use crate::direct::shape;
 
-/// In-memory backend state (M1: no persistence).
+/// In-memory backend state (M1: no persistence; M3: settings-driven agent).
 pub struct Core {
+    pub settings: crate::config::Config,
     pub sessions: BTreeMap<String, Value>,
     pub messages: BTreeMap<String, Vec<Value>>,
     /// Events produced while handling a REST request, as v1 legacy frames,
@@ -26,8 +27,9 @@ pub struct Core {
 }
 
 impl Core {
-    pub fn new() -> Self {
+    pub fn new(settings: crate::config::Config) -> Self {
         Self {
+            settings,
             sessions: BTreeMap::new(),
             messages: BTreeMap::new(),
             events: Vec::new(),
@@ -45,12 +47,6 @@ impl Core {
     }
 }
 
-impl Default for Core {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Route a REST request. Returns `(status, body)`.
 pub fn handle_rest(
     core: &mut Core,
@@ -64,10 +60,10 @@ pub fn handle_rest(
     match (method.as_str(), segs.as_slice()) {
         ("GET", ["path"]) => misc::path_info(),
         ("GET", ["project", "current"]) => misc::project_current(),
-        ("GET", ["config", "providers"]) => providers::config_providers(),
-        ("GET", ["provider"]) => providers::provider_root(),
-        ("GET", ["model", "default"]) => providers::model_default(),
-        ("GET", ["model"]) => providers::model_list(),
+        ("GET", ["config", "providers"]) => providers::config_providers(core),
+        ("GET", ["provider"]) => providers::provider_root(core),
+        ("GET", ["model", "default"]) => providers::model_default(core),
+        ("GET", ["model"]) => providers::model_list(core),
         ("GET", ["experimental", "capabilities"]) => misc::capabilities(),
         ("GET", ["experimental", "console"]) => misc::experimental_console(),
         ("GET", ["agent"]) => providers::agent_list(),
@@ -98,9 +94,65 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    use crate::config::Config;
+    use crate::safety::SafetyProfile;
+    use crate::safety::regions::ProtectedRegions;
+
+    /// Minimal config with only the model/provider-related fields varying.
+    fn cfg(model: Option<&str>, provider: &str) -> Config {
+        Config {
+            profile: SafetyProfile::Readonly,
+            regions: ProtectedRegions::defaults(),
+            host: "localhost".into(),
+            port: 20000,
+            protocol: "TCP".into(),
+            t32sys: std::path::PathBuf::from("/tmp/t32"),
+            hints: None,
+            log_dir: None,
+            model: model.map(str::to_string),
+            model_provider: provider.into(),
+            openai_base_url: "http://localhost:8000/v1".into(),
+            openai_api_key: "local".into(),
+            servers: std::path::PathBuf::from("/tmp/mcpServers.json"),
+        }
+    }
+
+    #[test]
+    fn providers_route_config_driven() {
+        let mut c = Core::new(cfg(Some("Qwen3.5-4B-MLX-4bit"), "openai"));
+        let q = json!({});
+        let (st, b) = handle_rest(&mut c, "GET", "/config/providers", &q, &json!({}));
+        assert_eq!(st, 200);
+        // SDK 类型钉死: models 是 {modelID: Model} 对象、default 是 {providerID: modelID} 映射
+        let p = &b["providers"][0];
+        assert_eq!(p["id"], "openai");
+        assert!(p["models"].get("Qwen3.5-4B-MLX-4bit").is_some());
+        assert_eq!(
+            p["models"]["Qwen3.5-4B-MLX-4bit"]["api"]["url"],
+            "http://localhost:8000/v1"
+        );
+        assert_eq!(b["default"]["openai"], "Qwen3.5-4B-MLX-4bit");
+        let (st, b2) = handle_rest(&mut c, "GET", "/provider", &q, &json!({}));
+        assert_eq!(st, 200);
+        assert_eq!(b2["default"]["openai"], "Qwen3.5-4B-MLX-4bit");
+        let (st, b3) = handle_rest(&mut c, "GET", "/model", &q, &json!({}));
+        assert_eq!(st, 200);
+        assert_eq!(b3["data"][0]["id"], "Qwen3.5-4B-MLX-4bit");
+    }
+
+    #[test]
+    fn providers_route_empty_when_no_model() {
+        let mut c = Core::new(cfg(None, "openai"));
+        let q = json!({});
+        let (st, b) = handle_rest(&mut c, "GET", "/config/providers", &q, &json!({}));
+        assert_eq!(st, 200);
+        assert_eq!(b["providers"].as_array().unwrap().len(), 0); // 空数组存活
+        assert!(b["default"].is_object());
+    }
+
     #[test]
     fn bootstrap_routes_200_correct_types() {
-        let mut c = Core::new();
+        let mut c = Core::new(cfg(None, "openai"));
         let q = json!({});
         let (st, b) = handle_rest(&mut c, "GET", "/config/providers", &q, &json!({}));
         assert_eq!(st, 200);
@@ -124,7 +176,7 @@ mod tests {
 
     #[test]
     fn unknown_route_is_404_not_200() {
-        let mut c = Core::new();
+        let mut c = Core::new(cfg(None, "openai"));
         let (st, b) = handle_rest(&mut c, "GET", "/nope/xyz", &json!({}), &json!({}));
         assert_eq!(st, 404);
         assert!(b["error"].is_string());
@@ -132,7 +184,7 @@ mod tests {
 
     #[test]
     fn session_lifecycle() {
-        let mut c = Core::new();
+        let mut c = Core::new(cfg(None, "openai"));
         let (st, s) = handle_rest(
             &mut c,
             "POST",
@@ -195,7 +247,7 @@ mod tests {
 
     #[test]
     fn session_message_and_permission_shapes() {
-        let mut c = Core::new();
+        let mut c = Core::new(cfg(None, "openai"));
         handle_rest(
             &mut c,
             "POST",
