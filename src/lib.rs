@@ -6,4 +6,5 @@ pub use adk_rust as adk;
 
 pub mod config;
 pub mod direct;
+pub mod mcp;
 pub mod safety;
