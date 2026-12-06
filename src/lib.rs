@@ -1,5 +1,9 @@
 //! trace32-agent — direct backend skeleton.
 
+/// adk-rust facade (crate lib name is `adk_rust`; re-exported under `adk` so
+/// module paths match the plan, e.g. `adk::tool::ToolPolicy`). M3 wiring.
+pub use adk_rust as adk;
+
 pub mod config;
 pub mod direct;
 pub mod safety;

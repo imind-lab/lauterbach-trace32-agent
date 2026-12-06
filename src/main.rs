@@ -11,7 +11,8 @@ use std::process::Command;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--direct") {
-        std::process::exit(trace32_agent::direct::server::run_server());
+        let rt = tokio::runtime::Runtime::new().expect("failed to start tokio runtime");
+        std::process::exit(rt.block_on(trace32_agent::direct::server::run_server()));
     }
     match launch() {
         Ok(code) => std::process::exit(code),

@@ -143,7 +143,7 @@ fn process_line(core: &mut Core, writer: &FrameWriter, line: &str) -> Flow {
 
 /// Run the direct-backend frame loop; returns the process exit code.
 #[cfg(unix)]
-pub fn run_server() -> i32 {
+pub async fn run_server() -> i32 {
     use std::io::Read;
 
     // FR-8.1: keep one private fd for protocol frames, then send fd1 to NUL.
@@ -204,7 +204,7 @@ pub fn run_server() -> i32 {
 }
 
 #[cfg(not(unix))]
-pub fn run_server() -> i32 {
+pub async fn run_server() -> i32 {
     0
 }
 
