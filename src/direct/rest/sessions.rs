@@ -3,6 +3,11 @@
 //! M1 stores everything in process memory (`Core`); nothing is persisted and no
 //! LLM is driven — a prompt simply records a user message and its text part
 //! (FR-7.5 explicit truncation).
+//!
+//! M3 Task 6: `Core` is shared (`Arc`), so handlers take `&Core` and guard the
+//! tables with std `Mutex` short critical sections — never held across an
+//! await. Lock acquisition order: `sessions` before `messages` (no path
+//! acquires them in the opposite order; future turn code must keep this).
 
 use serde_json::{Value, json};
 
@@ -71,19 +76,21 @@ fn extract_prompt_text(body: &Value) -> String {
 
 /// `GET /session` — all sessions, insertion/lexicographic order.
 pub fn session_list(core: &Core) -> (u16, Value) {
-    (200, Value::Array(core.sessions.values().cloned().collect()))
+    let sessions = core.sessions.lock().unwrap();
+    (200, Value::Array(sessions.values().cloned().collect()))
 }
 
 /// `POST /session` — create; duplicate id → 400. Emits session.created +
 /// session.updated (FR-7.4).
-pub fn session_create(core: &mut Core, body: &Value) -> (u16, Value) {
+pub fn session_create(core: &Core, body: &Value) -> (u16, Value) {
     let raw_id = body
         .get("id")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
+    let mut sessions = core.sessions.lock().unwrap();
     let sid = match raw_id {
         Some(id) => {
-            if core.sessions.contains_key(id) {
+            if sessions.contains_key(id) {
                 return (
                     400,
                     json!({ "error": format!("session already exists: {id}") }),
@@ -110,8 +117,13 @@ pub fn session_create(core: &mut Core, body: &Value) -> (u16, Value) {
     if let Some(model) = normalize_model(body.get("model")) {
         sess["model"] = model;
     }
-    core.sessions.insert(sid.clone(), sess.clone());
-    core.messages.entry(sid.clone()).or_default();
+    sessions.insert(sid.clone(), sess.clone());
+    core.messages
+        .lock()
+        .unwrap()
+        .entry(sid.clone())
+        .or_default();
+    drop(sessions);
     core.publish(
         "session.created",
         json!({ "sessionID": sid, "info": sess.clone() }),
@@ -125,8 +137,9 @@ pub fn session_create(core: &mut Core, body: &Value) -> (u16, Value) {
 
 /// `GET /session/status` — `{sid: {"type":"idle"}}`.
 pub fn session_status(core: &Core) -> (u16, Value) {
+    let sessions = core.sessions.lock().unwrap();
     let mut out = serde_json::Map::new();
-    for sid in core.sessions.keys() {
+    for sid in sessions.keys() {
         out.insert(sid.clone(), json!({ "type": "idle" }));
     }
     (200, Value::Object(out))
@@ -134,8 +147,8 @@ pub fn session_status(core: &Core) -> (u16, Value) {
 
 /// `GET /session/<sid>` — the session (or a fresh shell if unknown).
 pub fn session_get(core: &Core, sid: &str) -> (u16, Value) {
-    let sess = core
-        .sessions
+    let sessions = core.sessions.lock().unwrap();
+    let sess = sessions
         .get(sid)
         .cloned()
         .unwrap_or_else(|| shape::make_session(Some(sid), None));
@@ -143,9 +156,10 @@ pub fn session_get(core: &Core, sid: &str) -> (u16, Value) {
 }
 
 /// `PATCH /session/<sid>` — rename; unknown sid → 404 (FR-7.6).
-pub fn session_update(core: &mut Core, sid: &str, body: &Value) -> (u16, Value) {
+pub fn session_update(core: &Core, sid: &str, body: &Value) -> (u16, Value) {
     let updated = {
-        let Some(sess) = core.sessions.get_mut(sid) else {
+        let mut sessions = core.sessions.lock().unwrap();
+        let Some(sess) = sessions.get_mut(sid) else {
             return (404, json!({ "error": "session not found" }));
         };
         if let Some(title) = body.get("title").and_then(|v| v.as_str()) {
@@ -166,20 +180,24 @@ pub fn session_update(core: &mut Core, sid: &str, body: &Value) -> (u16, Value) 
 
 /// `GET /session/<sid>/message` — `[{"info": <v1 Message>, "parts": [...]}]`.
 pub fn session_messages(core: &Core, sid: &str) -> (u16, Value) {
-    let list = core.messages.get(sid).cloned().unwrap_or_default();
+    let messages = core.messages.lock().unwrap();
+    let list = messages.get(sid).cloned().unwrap_or_default();
     (200, Value::Array(list))
 }
 
 /// `POST /session/<sid>/{prompt,message}` — record a user message; empty text
 /// → 400 (IF-9). M1 does not drive an LLM.
-pub fn session_prompt(core: &mut Core, sid: &str, body: &Value) -> (u16, Value) {
+pub fn session_prompt(core: &Core, sid: &str, body: &Value) -> (u16, Value) {
     let text = extract_prompt_text(body);
     if text.is_empty() {
         return (400, json!({ "error": "empty prompt" }));
     }
-    core.sessions
-        .entry(sid.to_string())
-        .or_insert_with(|| shape::make_session(Some(sid), None));
+    {
+        let mut sessions = core.sessions.lock().unwrap();
+        sessions
+            .entry(sid.to_string())
+            .or_insert_with(|| shape::make_session(Some(sid), None));
+    }
 
     let user_id = shape::new_id("msg");
     let now = now_ms();
@@ -203,6 +221,8 @@ pub fn session_prompt(core: &mut Core, sid: &str, body: &Value) -> (u16, Value) 
 
     let entry = json!({ "info": user_info.clone(), "parts": [part.clone()] });
     core.messages
+        .lock()
+        .unwrap()
         .entry(sid.to_string())
         .or_default()
         .push(entry);
@@ -212,18 +232,21 @@ pub fn session_prompt(core: &mut Core, sid: &str, body: &Value) -> (u16, Value) 
 
     // First prompt names the session (first line, 30 chars) when it still
     // carries the placeholder title.
-    let info = core.sessions.get_mut(sid).map(|sess| {
-        let title = sess.get("title").and_then(|v| v.as_str()).unwrap_or("");
-        let placeholder = title.is_empty() || title == DEFAULT_TITLE;
-        if placeholder {
-            let t = title_from_text(&text, 30);
-            if !t.is_empty() {
-                sess["title"] = json!(t);
+    let info = {
+        let mut sessions = core.sessions.lock().unwrap();
+        sessions.get_mut(sid).map(|sess| {
+            let title = sess.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let placeholder = title.is_empty() || title == DEFAULT_TITLE;
+            if placeholder {
+                let t = title_from_text(&text, 30);
+                if !t.is_empty() {
+                    sess["title"] = json!(t);
+                }
             }
-        }
-        sess["time"]["updated"] = json!(now_ms());
-        sess.clone()
-    });
+            sess["time"]["updated"] = json!(now_ms());
+            sess.clone()
+        })
+    };
     core.publish("session.updated", json!({ "sessionID": sid, "info": info }));
     (200, user_info)
 }

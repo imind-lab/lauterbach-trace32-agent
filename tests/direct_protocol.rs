@@ -137,6 +137,68 @@ fn rest_requests_logged_to_stderr() {
     );
 }
 
+/// Session-create events must reach the TUI *before* the rest_reply for the
+/// POST that caused them (the TUI buffers events arriving while it awaits a
+/// fetch, then flushs them together; out-of-order events desync its message
+/// list). This is the single-writer FIFO property the async frame loop must
+/// keep (M3 plan Task 6, Review Focus 1).
+#[test]
+fn frame_order_events_before_reply() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_trace32-agent"))
+        .arg("--direct")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+
+    // consume hello + server.connected
+    let mut line = String::new();
+    for _ in 0..2 {
+        line.clear();
+        out.read_line(&mut line).unwrap();
+    }
+
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({"kind":"rest","id":21,"method":"POST","path":"/session","query":{},"body":{"id":"ses_x"}})
+    )
+    .unwrap();
+
+    let mut saw_created = false;
+    let mut saw_updated = false;
+    loop {
+        line.clear();
+        out.read_line(&mut line).unwrap();
+        let f: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        if f["kind"] == "event" {
+            let payload = &f["frame"]["payload"];
+            if payload["type"] == "session.created" && payload["properties"]["sessionID"] == "ses_x"
+            {
+                saw_created = true;
+            }
+            if payload["type"] == "session.updated" && payload["properties"]["sessionID"] == "ses_x"
+            {
+                saw_updated = true;
+            }
+        }
+        if f["kind"] == "rest_reply" && f["id"] == 21 {
+            assert!(
+                saw_created && saw_updated,
+                "events must precede rest_reply: created={saw_created} updated={saw_updated}"
+            );
+            break;
+        }
+    }
+
+    writeln!(stdin, "{{\"kind\":\"quit\"}}").unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success());
+}
+
 #[test]
 fn cli_version_smoke() {
     let out = Command::new(env!("CARGO_BIN_EXE_trace32-cli"))

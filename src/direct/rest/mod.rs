@@ -1,9 +1,16 @@
 //! REST dispatch and v1 shape (FR-7, IF-4, IF-9).
 //!
-//! Handlers take `(core, params, query, body)` but dispatch is segment-based (no
-//! regex): the path is split on `/`, empty segments dropped, then matched against
-//! a static arm table. Unmatched routes return `404` with an `error` string —
-//! never a `200` empty body (FR-7.3).
+//! Handlers take `(&Arc<Core>, params, query, body)` but dispatch is
+//! segment-based (no regex): the path is split on `/`, empty segments dropped,
+//! then matched against a static arm table. Unmatched routes return `404` with
+//! an `error` string — never a `200` empty body (FR-7.3).
+//!
+//! M3 Task 6: `Core` is now shared (Arc) across the stdin pump and spawned
+//! turn tasks. Event emission goes through one `mpsc` channel (`Core::publish`
+//! → `tx.try_send` of the full wire frame); `rest_reply` frames use the same
+//! channel, so a single FIFO guarantees events land before the reply that
+//! caused them. std Mutexes guard the tables with short critical sections —
+//! never held across an await.
 
 pub mod misc;
 pub mod permission;
@@ -11,45 +18,46 @@ pub mod providers;
 pub mod sessions;
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
 use crate::direct::shape;
 
-/// In-memory backend state (M1: no persistence; M3: settings-driven agent).
+/// Shared in-memory backend state (M1: no persistence; M3: settings-driven
+/// agent). `parts` is the M3 part table (Task 7/10 populate it; no disk
+/// persistence in M3). `tx` carries every wire frame the pump writes.
 pub struct Core {
     pub settings: crate::config::Config,
-    pub sessions: BTreeMap<String, Value>,
-    pub messages: BTreeMap<String, Vec<Value>>,
-    /// Events produced while handling a REST request, as v1 legacy frames,
-    /// drained by the server frame loop and written as `event` frames.
-    pub events: Vec<Value>,
+    pub sessions: Mutex<BTreeMap<String, Value>>,
+    pub messages: Mutex<BTreeMap<String, Vec<Value>>>,
+    pub parts: Mutex<BTreeMap<String, Vec<Value>>>,
+    pub tx: tokio::sync::mpsc::Sender<Value>,
 }
 
 impl Core {
-    pub fn new(settings: crate::config::Config) -> Self {
+    pub fn new(settings: crate::config::Config, tx: tokio::sync::mpsc::Sender<Value>) -> Self {
         Self {
             settings,
-            sessions: BTreeMap::new(),
-            messages: BTreeMap::new(),
-            events: Vec::new(),
+            sessions: Mutex::new(BTreeMap::new()),
+            messages: Mutex::new(BTreeMap::new()),
+            parts: Mutex::new(BTreeMap::new()),
+            tx,
         }
     }
 
-    /// Queue an event frame (v1 `{payload:{id,type,properties}}`).
-    pub fn publish(&mut self, etype: &str, data: Value) {
-        self.events.push(shape::legacy_frame(etype, data));
-    }
-
-    /// Drain queued event frames.
-    pub fn take_events(&mut self) -> Vec<Value> {
-        std::mem::take(&mut self.events)
+    /// Queue a v1 event as a full wire frame (`{"kind":"event","frame":…}`).
+    /// Failed sends are ignored: after the pump exits there is no consumer and
+    /// the process shuts down anyway.
+    pub fn publish(&self, etype: &str, data: Value) {
+        let frame = json!({ "kind": "event", "frame": shape::legacy_frame(etype, data) });
+        let _ = self.tx.try_send(frame);
     }
 }
 
 /// Route a REST request. Returns `(status, body)`.
-pub fn handle_rest(
-    core: &mut Core,
+pub async fn handle_rest(
+    core: &Arc<Core>,
     method: &str,
     path: &str,
     _query: &Value,
@@ -117,11 +125,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn providers_route_config_driven() {
-        let mut c = Core::new(cfg(Some("Qwen3.5-4B-MLX-4bit"), "openai"));
+    fn core(settings: Config) -> Arc<Core> {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1024);
+        Arc::new(Core::new(settings, tx))
+    }
+
+    #[tokio::test]
+    async fn providers_route_config_driven() {
+        let c = core(cfg(Some("Qwen3.5-4B-MLX-4bit"), "openai"));
         let q = json!({});
-        let (st, b) = handle_rest(&mut c, "GET", "/config/providers", &q, &json!({}));
+        let (st, b) = handle_rest(&c, "GET", "/config/providers", &q, &json!({})).await;
         assert_eq!(st, 200);
         // SDK 类型钉死: models 是 {modelID: Model} 对象、default 是 {providerID: modelID} 映射
         let p = &b["providers"][0];
@@ -132,171 +145,162 @@ mod tests {
             "http://localhost:8000/v1"
         );
         assert_eq!(b["default"]["openai"], "Qwen3.5-4B-MLX-4bit");
-        let (st, b2) = handle_rest(&mut c, "GET", "/provider", &q, &json!({}));
+        let (st, b2) = handle_rest(&c, "GET", "/provider", &q, &json!({})).await;
         assert_eq!(st, 200);
         assert_eq!(b2["default"]["openai"], "Qwen3.5-4B-MLX-4bit");
-        let (st, b3) = handle_rest(&mut c, "GET", "/model", &q, &json!({}));
+        let (st, b3) = handle_rest(&c, "GET", "/model", &q, &json!({})).await;
         assert_eq!(st, 200);
         assert_eq!(b3["data"][0]["id"], "Qwen3.5-4B-MLX-4bit");
     }
 
-    #[test]
-    fn providers_route_empty_when_no_model() {
-        let mut c = Core::new(cfg(None, "openai"));
+    #[tokio::test]
+    async fn providers_route_empty_when_no_model() {
+        let c = core(cfg(None, "openai"));
         let q = json!({});
-        let (st, b) = handle_rest(&mut c, "GET", "/config/providers", &q, &json!({}));
+        let (st, b) = handle_rest(&c, "GET", "/config/providers", &q, &json!({})).await;
         assert_eq!(st, 200);
         assert_eq!(b["providers"].as_array().unwrap().len(), 0); // 空数组存活
         assert!(b["default"].is_object());
     }
 
-    #[test]
-    fn bootstrap_routes_200_correct_types() {
-        let mut c = Core::new(cfg(None, "openai"));
+    #[tokio::test]
+    async fn bootstrap_routes_200_correct_types() {
+        let c = core(cfg(None, "openai"));
         let q = json!({});
-        let (st, b) = handle_rest(&mut c, "GET", "/config/providers", &q, &json!({}));
+        let (st, b) = handle_rest(&c, "GET", "/config/providers", &q, &json!({})).await;
         assert_eq!(st, 200);
         assert!(b["providers"].is_array(), "providers must be array");
         assert!(b["default"].is_object());
 
-        let (st, b) = handle_rest(&mut c, "GET", "/agent", &q, &json!({}));
+        let (st, b) = handle_rest(&c, "GET", "/agent", &q, &json!({})).await;
         assert_eq!(st, 200);
         assert!(b.is_array(), "agent must be array");
 
-        let (st, b) = handle_rest(&mut c, "GET", "/config", &q, &json!({}));
+        let (st, b) = handle_rest(&c, "GET", "/config", &q, &json!({})).await;
         assert_eq!(st, 200);
         assert!(b["agent"].is_object());
 
-        let (st, b) = handle_rest(&mut c, "GET", "/provider", &q, &json!({}));
+        let (st, b) = handle_rest(&c, "GET", "/provider", &q, &json!({})).await;
         assert_eq!(st, 200);
         assert!(b["all"].is_array());
         assert!(b["default"].is_object());
         assert!(b["connected"].is_array());
     }
 
-    #[test]
-    fn unknown_route_is_404_not_200() {
-        let mut c = Core::new(cfg(None, "openai"));
-        let (st, b) = handle_rest(&mut c, "GET", "/nope/xyz", &json!({}), &json!({}));
+    #[tokio::test]
+    async fn unknown_route_is_404_not_200() {
+        let c = core(cfg(None, "openai"));
+        let (st, b) = handle_rest(&c, "GET", "/nope/xyz", &json!({}), &json!({})).await;
         assert_eq!(st, 404);
         assert!(b["error"].is_string());
     }
 
-    #[test]
-    fn session_lifecycle() {
-        let mut c = Core::new(cfg(None, "openai"));
+    #[tokio::test]
+    async fn session_lifecycle() {
+        let c = core(cfg(None, "openai"));
         let (st, s) = handle_rest(
-            &mut c,
+            &c,
             "POST",
             "/session",
             &json!({}),
             &json!({"id":"ses_a","title":"T"}),
-        );
+        )
+        .await;
         assert_eq!(st, 200);
         assert_eq!(s["id"], "ses_a");
 
-        let (st, _) = handle_rest(
-            &mut c,
-            "POST",
-            "/session",
-            &json!({}),
-            &json!({"id":"ses_a"}),
-        );
+        let (st, _) = handle_rest(&c, "POST", "/session", &json!({}), &json!({"id":"ses_a"})).await;
         assert_eq!(st, 400); // duplicate
 
-        let (st, list) = handle_rest(&mut c, "GET", "/session", &json!({}), &json!({}));
+        let (st, list) = handle_rest(&c, "GET", "/session", &json!({}), &json!({})).await;
         assert_eq!(st, 200);
         assert_eq!(list.as_array().unwrap().len(), 1);
 
         let (st, _) = handle_rest(
-            &mut c,
+            &c,
             "PATCH",
             "/session/ses_a",
             &json!({}),
             &json!({"title":"新名"}),
-        );
+        )
+        .await;
         assert_eq!(st, 200);
 
         let (st, _) = handle_rest(
-            &mut c,
+            &c,
             "PATCH",
             "/session/missing",
             &json!({}),
             &json!({"title":"x"}),
-        );
+        )
+        .await;
         assert_eq!(st, 404);
 
         let (st, _) = handle_rest(
-            &mut c,
+            &c,
             "POST",
             "/session/ses_a/prompt",
             &json!({}),
             &json!({"text":"hi"}),
-        );
+        )
+        .await;
         assert_eq!(st, 200);
 
         let (st, _) = handle_rest(
-            &mut c,
+            &c,
             "POST",
             "/session/ses_a/prompt",
             &json!({}),
             &json!({"text":"  "}),
-        );
+        )
+        .await;
         assert_eq!(st, 400);
     }
 
-    #[test]
-    fn session_message_and_permission_shapes() {
-        let mut c = Core::new(cfg(None, "openai"));
-        handle_rest(
-            &mut c,
-            "POST",
-            "/session",
-            &json!({}),
-            &json!({"id":"ses_b"}),
-        );
+    #[tokio::test]
+    async fn session_message_and_permission_shapes() {
+        let c = core(cfg(None, "openai"));
+        handle_rest(&c, "POST", "/session", &json!({}), &json!({"id":"ses_b"})).await;
         let (st, reply) = handle_rest(
-            &mut c,
+            &c,
             "POST",
             "/session/ses_b/message",
             &json!({}),
             &json!({"parts":[{"type":"text","text":"hello"}]}),
-        );
+        )
+        .await;
         assert_eq!(st, 200);
         assert_eq!(reply["role"], "user");
 
-        let (st, msgs) = handle_rest(
-            &mut c,
-            "GET",
-            "/session/ses_b/message",
-            &json!({}),
-            &json!({}),
-        );
+        let (st, msgs) =
+            handle_rest(&c, "GET", "/session/ses_b/message", &json!({}), &json!({})).await;
         assert_eq!(st, 200);
         let arr = msgs.as_array().unwrap();
         assert_eq!(arr.len(), 1);
         assert!(arr[0]["info"].is_object());
         assert!(arr[0]["parts"].is_array());
 
-        let (st, status) = handle_rest(&mut c, "GET", "/session/status", &json!({}), &json!({}));
+        let (st, status) = handle_rest(&c, "GET", "/session/status", &json!({}), &json!({})).await;
         assert_eq!(st, 200);
         assert_eq!(status["ses_b"]["type"], "idle");
 
-        let (st, list) = handle_rest(&mut c, "GET", "/session/ses_b/todo", &json!({}), &json!({}));
+        let (st, list) =
+            handle_rest(&c, "GET", "/session/ses_b/todo", &json!({}), &json!({})).await;
         assert_eq!(st, 200);
         assert!(list.is_array());
 
-        let (st, perm) = handle_rest(&mut c, "GET", "/permission", &json!({}), &json!({}));
+        let (st, perm) = handle_rest(&c, "GET", "/permission", &json!({}), &json!({})).await;
         assert_eq!(st, 200);
         assert!(perm["data"].is_array());
 
         let (st, rep) = handle_rest(
-            &mut c,
+            &c,
             "POST",
             "/permission/per_1/reply",
             &json!({}),
             &json!({"reply":"always"}),
-        );
+        )
+        .await;
         assert_eq!(st, 200);
         assert_eq!(rep["reply"], "always");
     }

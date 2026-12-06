@@ -7,6 +7,16 @@
 //! raw and decoded lossily as UTF-8; `rest` frames dispatch through
 //! `handle_rest`, `quit` exits, unknown frames are ignored, and a single bad
 //! frame never kills the process (a rest frame with an `id` still gets a 500).
+//!
+//! M3 Task 6: single-writer event pump. Every frame after the handshake goes
+//! through one `mpsc` channel — events (via `Core::publish`) *and* `rest_reply`
+//! frames — so the FIFO guarantees events land before the reply that caused
+//! them. The pump is the only task that touches the protocol fd after startup;
+//! a failed write makes it signal `exit` and the whole process stops. Each
+//! `rest` frame runs in its own task whose `JoinHandle` isolates panics (the
+//! async equivalent of `catch_unwind`).
+
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
@@ -15,7 +25,8 @@ use crate::direct::rest::{Core, handle_rest};
 use crate::direct::shape;
 
 #[cfg(unix)]
-use std::sync::Mutex;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::{mpsc, watch};
 
 /// Serializes all protocol writes (FR-8.1: one lock for every frame write).
 #[cfg(unix)]
@@ -30,7 +41,9 @@ pub struct FrameWriter {
 
 #[cfg(unix)]
 impl FrameWriter {
-    pub fn write(&self, frame: &Value) {
+    /// Write one frame in full. Returns `false` when the fd failed (broken
+    /// pipe / closed read end): the caller must stop — the TUI is gone.
+    pub fn write(&self, frame: &Value) -> bool {
         let bytes = protocol::encode(frame);
         let _guard = match WRITE_LOCK.lock() {
             Ok(g) => g,
@@ -46,10 +59,11 @@ impl FrameWriter {
                 )
             };
             if n <= 0 {
-                break;
+                return false;
             }
             off += n as usize;
         }
+        true
     }
 }
 
@@ -61,11 +75,10 @@ pub struct FrameWriter {
 #[cfg(not(unix))]
 impl FrameWriter {
     /// Fallback: write to stdout (no fd juggling possible off-unix).
-    pub fn write(&self, frame: &Value) {
+    pub fn write(&self, frame: &Value) -> bool {
         use std::io::Write as _;
         let bytes = protocol::encode(frame);
-        let mut out = std::io::stdout();
-        let _ = out.write_all(&bytes);
+        std::io::stdout().write_all(&bytes).is_ok()
     }
 }
 
@@ -75,16 +88,46 @@ enum Flow {
     Quit,
 }
 
-/// Emit all events queued by a REST handler as `event` frames.
-fn drain_events(core: &mut Core, writer: &FrameWriter) {
-    for evt in core.take_events() {
-        writer.write(&json!({ "kind": "event", "frame": evt }));
+/// Pump all frames to the protocol fd. This is the single writer after the
+/// handshake; `rx` is the FIFO that keeps events ahead of their replies.
+/// Returns on: exit signal (after draining whatever is still queued), the
+/// channel closing, or a failed write (which signals `exit` so the stdin pump
+/// stops too).
+#[cfg(unix)]
+async fn event_pump(
+    mut rx: mpsc::Receiver<Value>,
+    writer: FrameWriter,
+    mut exit_rx: watch::Receiver<bool>,
+    exit_tx: watch::Sender<bool>,
+) {
+    loop {
+        tokio::select! {
+            changed = exit_rx.changed() => {
+                let _ = changed; // quit/EOF or sibling failure: flush, then stop
+                while let Ok(frame) = rx.try_recv() {
+                    if !writer.write(&frame) {
+                        break;
+                    }
+                }
+                return;
+            }
+            frame = rx.recv() => {
+                let Some(frame) = frame else {
+                    return; // all senders dropped
+                };
+                if !writer.write(&frame) {
+                    let _ = exit_tx.send(true);
+                    return;
+                }
+            }
+        }
     }
 }
 
 /// Handle one decoded stdin line. `rest` → `handle_rest` (panics contained,
 /// 500 with the echoed id); `quit` → stop; anything else → ignore.
-fn process_line(core: &mut Core, writer: &FrameWriter, line: &str) -> Flow {
+#[cfg(unix)]
+async fn process_line(core: &Arc<Core>, tx: &mpsc::Sender<Value>, line: &str) -> Flow {
     let Some(frame) = protocol::decode_line(line) else {
         return Flow::Continue;
     };
@@ -95,8 +138,13 @@ fn process_line(core: &mut Core, writer: &FrameWriter, line: &str) -> Flow {
             let method = frame
                 .get("method")
                 .and_then(|v| v.as_str())
-                .unwrap_or("GET");
-            let path = frame.get("path").and_then(|v| v.as_str()).unwrap_or("/");
+                .unwrap_or("GET")
+                .to_string();
+            let path = frame
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("/")
+                .to_string();
             let query = frame.get("query").cloned().unwrap_or(json!({}));
             let body = frame
                 .get("body")
@@ -104,34 +152,40 @@ fn process_line(core: &mut Core, writer: &FrameWriter, line: &str) -> Flow {
                 .filter(Value::is_object)
                 .unwrap_or(json!({}));
             let id = frame.get("id").cloned().unwrap_or(Value::Null);
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                handle_rest(core, method, path, &query, &body)
-            }));
-            // stderr is the audit channel (fd1 is NUL; all protocol frames go
-            // through the private fd). One line per request, with the outcome.
-            match &result {
-                Ok((status, _)) => eprintln!("[direct] rest {method} {path} -> {status}"),
-                Err(_) => eprintln!("[direct] rest {method} {path} -> 500 (panic)"),
-            }
-            match result {
+            // Audit label captured up front (the `method`/`path` strings move
+            // into the task below).
+            let audit = format!("[direct] rest {method} {path}");
+            // Panic isolation: run the handler in its own task. `JoinHandle`
+            // turns a panicking handler into `Err`, keeping the frame loop
+            // alive (single-frame exception isolation). Events published inside
+            // the handler plus the reply below share one channel → FIFO.
+            let task_core = core.clone();
+            let task = tokio::spawn(async move {
+                handle_rest(&task_core, &method, &path, &query, &body).await
+            });
+            match task.await {
                 Ok((status, reply_body)) => {
-                    drain_events(core, writer);
-                    writer.write(&json!({
+                    // stderr is the audit channel (fd1 is NUL; all protocol
+                    // frames go through the private fd).
+                    eprintln!("{audit} -> {status}");
+                    let frametx = json!({
                         "kind": "rest_reply",
                         "id": id,
                         "status": status,
                         "body": reply_body,
-                    }));
+                    });
+                    let _ = tx.send(frametx).await;
                 }
                 Err(_) => {
-                    drain_events(core, writer);
+                    eprintln!("{audit} -> 500 (panic)");
                     if !id.is_null() {
-                        writer.write(&json!({
+                        let frametx = json!({
                             "kind": "rest_reply",
                             "id": id,
                             "status": 500,
                             "body": { "error": "backend error" },
-                        }));
+                        });
+                        let _ = tx.send(frametx).await;
                     }
                 }
             }
@@ -144,8 +198,6 @@ fn process_line(core: &mut Core, writer: &FrameWriter, line: &str) -> Flow {
 /// Run the direct-backend frame loop; returns the process exit code.
 #[cfg(unix)]
 pub async fn run_server() -> i32 {
-    use std::io::Read;
-
     // FR-8.1: keep one private fd for protocol frames, then send fd1 to NUL.
     let proto_fd = unsafe { libc::dup(1) };
     unsafe {
@@ -156,6 +208,7 @@ pub async fn run_server() -> i32 {
         }
     }
     let writer = FrameWriter { fd: proto_fd };
+
     let cwd = std::env::current_dir().unwrap_or_default();
     // `std::env::home_dir` is deprecated; HOME is the unix equivalent used by
     // the config precedence chain (`~/.trace32-agent/config.json`).
@@ -169,50 +222,60 @@ pub async fn run_server() -> i32 {
             return 2;
         }
     };
-    let mut core = Core::new(settings);
 
-    // Handshake (FR-8.2): hello → server.connected → session replay.
+    let (tx, rx) = mpsc::channel::<Value>(1024);
+    let core = Arc::new(Core::new(settings, tx.clone()));
+    let (exit_tx, mut exit_rx) = watch::channel(false);
+
+    // Handshake (FR-8.2): hello → server.connected → session replay. These go
+    // straight to the fd before the pump starts, so the TUI sees them first
+    // and out of the FIFO (which only carries frames from here on).
     writer.write(&json!({ "kind": "hello", "version": "2" }));
     writer.write(&json!({
         "kind": "event",
         "frame": shape::legacy_frame("server.connected", json!({})),
     }));
-    for sess in core.sessions.values() {
-        writer.write(&json!({
-            "kind": "event",
-            "frame": shape::legacy_frame("session.updated", json!({ "info": sess })),
-        }));
+    {
+        let sessions = core.sessions.lock().unwrap();
+        for sess in sessions.values() {
+            writer.write(&json!({
+                "kind": "event",
+                "frame": shape::legacy_frame("session.updated", json!({ "info": sess })),
+            }));
+        }
     }
 
-    // stdin pump (FR-8.3): raw read, lossy UTF-8, line-by-line.
-    let mut reader = std::io::stdin().lock();
-    let mut pending: Vec<u8> = Vec::new();
-    let mut chunk = vec![0u8; 65536];
-    'outer: loop {
-        let n = match reader.read(&mut chunk) {
-            Ok(0) => {
-                if !pending.is_empty() {
-                    for line in protocol::split_lines(&pending) {
-                        if process_line(&mut core, &writer, &line) == Flow::Quit {
-                            break 'outer;
-                        }
-                    }
-                }
+    // Event pump: the single writer for everything after the handshake. A
+    // failed write signals the stdin pump via `exit` so the process stops.
+    let pump = tokio::spawn(event_pump(rx, writer, exit_rx.clone(), exit_tx.clone()));
+
+    // stdin pump (FR-8.3): lossy UTF-8 line loop; stops on quit/EOF or when
+    // the event pump reports a write failure.
+    let mut stdin = BufReader::new(tokio::io::stdin());
+    let mut line = String::new();
+    loop {
+        tokio::select! {
+            changed = exit_rx.changed() => {
+                let _ = changed; // pump failed or sibling exit: stop
                 break;
             }
-            Ok(n) => n,
-            Err(_) => break,
-        };
-        pending.extend_from_slice(&chunk[..n]);
-        while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
-            for line in protocol::split_lines(&line_bytes) {
-                if process_line(&mut core, &writer, &line) == Flow::Quit {
-                    break 'outer;
+            res = stdin.read_line(&mut line) => {
+                match res {
+                    Ok(0) => break, // EOF: graceful exit, same as a quit frame
+                    Ok(_) => {
+                        if process_line(&core, &tx, &line).await == Flow::Quit {
+                            break;
+                        }
+                        line.clear();
+                    }
+                    Err(_) => break,
                 }
             }
         }
     }
+    // Signal the pump (it drains what is still queued), then wait for it.
+    let _ = exit_tx.send(true);
+    let _ = pump.await;
     0
 }
 
@@ -230,13 +293,29 @@ mod tests {
         let mut fds = [0i32; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         let w = FrameWriter { fd: fds[1] };
-        w.write(&serde_json::json!({"kind":"hello","version":"2"}));
+        assert!(w.write(&serde_json::json!({"kind":"hello","version":"2"})));
         let mut buf = [0u8; 64];
         let n = unsafe { libc::read(fds[0], buf.as_mut_ptr() as *mut _, buf.len()) };
         let s = String::from_utf8_lossy(&buf[..n as usize]).to_string();
         assert!(s.contains("\"kind\":\"hello\"") && s.ends_with('\n'));
         unsafe {
             libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
+
+    #[test]
+    fn frame_writer_reports_failure_on_closed_pipe() {
+        // The read end is closed: the write must fail (EPIPE — SIGPIPE is
+        // ignored by the Rust runtime), and the pump uses that as "TUI gone".
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let w = FrameWriter { fd: fds[1] };
+        unsafe {
+            libc::close(fds[0]);
+        }
+        assert!(!w.write(&serde_json::json!({"kind":"hello","version":"2"})));
+        unsafe {
             libc::close(fds[1]);
         }
     }
