@@ -16,7 +16,7 @@ pub const MCP_SERVER_NAME: &str = "lauterbach-trace32-mcp";
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
