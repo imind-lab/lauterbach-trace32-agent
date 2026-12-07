@@ -4,6 +4,7 @@
 /// module paths match the plan, e.g. `adk::tool::ToolPolicy`). M3 wiring.
 pub use adk_rust as adk;
 
+pub mod agent;
 pub mod config;
 pub mod direct;
 pub mod mcp;
