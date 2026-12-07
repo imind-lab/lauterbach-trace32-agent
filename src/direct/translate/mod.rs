@@ -259,11 +259,19 @@ impl PartStream {
         if !self.content_arrived {
             self.content_arrived = true;
             if let Some(ph) = self.placeholder.take() {
-                let mut parts = self.parts.lock().unwrap();
-                if let Some(pos) = parts.iter().position(|p| *p == ph) {
-                    parts.remove(pos);
-                }
-                let mut hidden = ph;
+                // 按 id 退役，不按值：宿主可能已改写过占位文本（events.rs
+                // `placeholder_become`），登记的克隆是旧值；id 不变。
+                let ph_id = ph.get("id").and_then(Value::as_str).map(str::to_string);
+                let live = {
+                    let mut parts = self.parts.lock().unwrap();
+                    ph_id.as_deref().and_then(|pid| {
+                        parts
+                            .iter()
+                            .position(|p| p.get("id").and_then(Value::as_str) == Some(pid))
+                            .map(|pos| parts.remove(pos))
+                    })
+                };
+                let mut hidden = live.unwrap_or(ph);
                 hidden["text"] = json!("");
                 hidden["ignored"] = json!(true);
                 (self.publish)("message.part.updated", json!({ "part": hidden }));
@@ -581,6 +589,52 @@ mod tests {
                 && d["part"]["text"] == ""
                 && d["part"]["ignored"] == true
         }));
+    }
+
+    // 4) 占位被宿主改写后（events.rs `placeholder_become` 语义：改同 id part
+    //    的 text，不经过 add）再 add 首个真实内容，仍必须按 **id** 退役它——
+    //    按值匹配会因文本被改写而失联，新 part 会与占位相邻合并、`error` 等
+    //    字段被丢弃（M3 场景 5 实锤：错误 part 并进 🤔 且丢 error 键）。
+    #[test]
+    fn placeholder_retired_by_id_after_host_rewrite() {
+        let parts = Arc::new(Mutex::new(vec![json!({
+            "id": "ph", "messageID": "m1", "sessionID": "ses1",
+            "type": "text", "text": "⏳ 启动中…",
+        })]));
+        let (log, publish) = recorder();
+        let mut s = stream("m1", parts.clone(), publish);
+        s.set_placeholder(parts.lock().unwrap()[0].clone());
+        // 宿主导表：文本改掉，id 不变（等价 placeholder_become）。
+        {
+            let mut parts = parts.lock().unwrap();
+            parts[0]["text"] = json!("🤔 分析中…");
+        }
+        let mut err = s.new_part("text");
+        err["text"] = json!("\n[agent 错误] boom");
+        err["error"] = json!(true);
+        s.add(err);
+        {
+            let parts = parts.lock().unwrap();
+            assert_eq!(parts.len(), 1, "改写后的占位同样必须被移除");
+            let p = &parts[0];
+            assert!(
+                p["id"].as_str().unwrap().starts_with("prt_"),
+                "残留的必须是新 part"
+            );
+            assert_eq!(
+                p["text"], "\n[agent 错误] boom",
+                "错误 part 独立，不得并入占位"
+            );
+            assert_eq!(p["error"], true, "error 字段不得在合并中丢失");
+        }
+        // hidden 帧用**当前（改写后）**的占位版本置空，而非登记的旧克隆。
+        let log = log.lock().unwrap();
+        let hidden = log
+            .iter()
+            .find(|(t, d)| t == "message.part.updated" && d["part"]["id"] == "ph")
+            .expect("占位隐退帧");
+        assert_eq!(hidden.1["part"]["ignored"], true);
+        assert_eq!(hidden.1["part"]["text"], "");
     }
 
     // 3) 输出块：emit_tool_output 插到本工具 part 之后（id 排序位）、``` 围栏、正文 strip
