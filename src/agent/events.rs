@@ -606,11 +606,25 @@ async fn run_turn_inner(core: &Arc<Core>, sid: &str, text: &str, token: Option<C
             return;
         }
     };
-    let mut es = match runtime
+    // `run()` itself may take a while (first model round trip); wrap it in
+    // the same select as the stream loop so an abort during the model wait
+    // finishes immediately instead of waiting for the first event.
+    let run_fut = runtime
         .runner
-        .run(user_id, session_id, Content::new("user").with_text(text))
-        .await
-    {
+        .run(user_id, session_id, Content::new("user").with_text(text));
+    let es = match &token {
+        Some(tok) => {
+            tokio::select! {
+                _ = tok.cancelled() => {
+                    finish_cancelled(core, sid, &mut asst, &mut stream).await;
+                    return;
+                }
+                res = run_fut => res,
+            }
+        }
+        None => run_fut.await,
+    };
+    let mut es = match es {
         Ok(s) => s,
         Err(err) => {
             startup_failed(

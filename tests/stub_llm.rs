@@ -3,18 +3,34 @@
 //!
 //! Serves a fixed two-chunk text response at `POST /chat/completions`:
 //! chunk "你好，" then "世界", then a `finish_reason: stop` terminal chunk
-//! followed by `[DONE]`. Task 11 extends this with scriptable multi-branch
-//! responses (tool calls, errors, empty turns).
+//! followed by `[DONE]`.
+//!
+//! Task 11 adds the scripted endpoint (`spawn_scripted_llm`): per-request
+//! scripted turns (text / tool calls / finish / slow / error) served at
+//! `POST /v1/chat/completions`, for the full-chain e2e tests.
 //!
 //! Wire format verified against `adk-model-3.0.0` `openai_compatible.rs`:
 //! the stream is parsed per `data:` line; each `choices[0].delta.content`
 //! becomes one partial `LlmResponse`; the chunk carrying `finish_reason`
 //! becomes `partial: false, turn_complete: true`.
+//!
+//! Shared test stub: the fixed probe endpoint is exercised by `adk_probe`,
+//! the scripted part by `e2e_m3` — each consumer sees only its half, so the
+//! file outright permits dead code instead of sprinkling `allow` at include
+//! sites.
+
+#![allow(dead_code)]
 
 use axum::Router;
+use axum::body::Body;
+use axum::extract::State;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderValue};
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
+use serde_json::json;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const SSE_FIXED: &str = concat!(
     "data: ",
@@ -63,4 +79,155 @@ async fn handle_chat() -> (HeaderMap, &'static str) {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
     (headers, SSE_FIXED)
+}
+
+// ------------------------------------------------------------- 脚本化桩
+
+/// One SSE chunk of a scripted turn (OpenAI `chat.completion.chunk` delta).
+#[derive(Debug, Clone)]
+pub enum Chunk {
+    /// Text delta: `choices[0].delta.content`.
+    Text(&'static str),
+    /// One complete tool call: `choices[0].delta.tool_calls[0]` with the
+    /// full `arguments` JSON text (adk accumulates by index; a single chunk
+    /// with complete JSON is the normal case).
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: String,
+    },
+    /// Terminal chunk with this `finish_reason` ("stop" | "tool_calls").
+    Finish(&'static str),
+    /// Sleep this many milliseconds before streaming (position-independent;
+    /// used for the abort-during-slow-turn scenario).
+    Slow(u64),
+    /// Respond with HTTP 500 + a JSON error body instead of SSE.
+    Error,
+}
+
+/// One scripted model response (one request → one turn).
+#[derive(Debug, Clone)]
+pub struct ScriptedTurn {
+    pub chunks: Vec<Chunk>,
+}
+
+/// A scripted LLM: request N gets `turns[N]`; out-of-range requests replay
+/// the last turn, so a retried provider error keeps failing identically.
+#[derive(Debug, Clone)]
+pub struct SseScript {
+    pub turns: Vec<ScriptedTurn>,
+}
+
+impl SseScript {
+    /// The turn for request `idx` (out of range → last, clamp).
+    pub fn turn_for(&self, idx: usize) -> &ScriptedTurn {
+        let h = self.turns.len().saturating_sub(1);
+        &self.turns[idx.min(h)]
+    }
+}
+
+/// A running scripted-stub server (aborts on drop).
+pub struct ScriptedLlm {
+    pub addr: std::net::SocketAddr,
+    pub handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ScriptedLlm {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+/// State shared with the axum handler.
+#[derive(Clone)]
+struct Stub {
+    script: SseScript,
+    next: Arc<AtomicUsize>,
+}
+
+/// Start a scripted OpenAI-compatible SSE stub on an ephemeral port. Point
+/// `TRACE32_OPENAI_BASE_URL` at `http://{addr}/v1` (the adk client requests
+/// `{base_url}/chat/completions`).
+pub async fn spawn_scripted_llm(script: SseScript) -> ScriptedLlm {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    let stub = Stub {
+        script,
+        next: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route("/v1/chat/completions", post(handle_scripted))
+        .fallback(|uri: axum::http::Uri| async move {
+            eprintln!("[stub] FALLBACK (unmatched) {uri}");
+            axum::http::StatusCode::NOT_FOUND.into_response()
+        })
+        .with_state(stub);
+    let addr2 = addr;
+    let handle = tokio::spawn(async move {
+        eprintln!("[stub] serving on {addr2}");
+        axum::serve(listener, app)
+            .await
+            .unwrap_or_else(|e| panic!("serve scripted llm: {e}"));
+    });
+    ScriptedLlm { addr, handle }
+}
+
+async fn handle_scripted(State(stub): State<Stub>) -> Response {
+    let idx = stub.next.fetch_add(1, Ordering::SeqCst);
+    eprintln!("[stub] request {idx}");
+    let turn = stub.script.turn_for(idx);
+
+    // Pre-pass: Slow chunks delay the response; Error turns answer 500.
+    for chunk in &turn.chunks {
+        match chunk {
+            Chunk::Slow(ms) => tokio::time::sleep(std::time::Duration::from_millis(*ms)).await,
+            Chunk::Error => {
+                return Response::builder()
+                    .status(500)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"error":{"message":"stub boom","type":"server_error"}}"#,
+                    ))
+                    .expect("static response");
+            }
+            _ => {}
+        }
+    }
+
+    // First chunk carries the role (defensive; the adk parser does not
+    // require it — the fixed probe stub has none and works).
+    let mut sse = String::from("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n");
+    for chunk in &turn.chunks {
+        let payload = match chunk {
+            Chunk::Text(t) => json!({ "choices": [{ "delta": { "content": t } }] }),
+            Chunk::ToolCall {
+                id,
+                name,
+                arguments,
+            } => json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": id,
+                            "type": "function",
+                            "function": { "name": name, "arguments": arguments },
+                        }]
+                    }
+                }]
+            }),
+            Chunk::Finish(reason) => {
+                json!({ "choices": [{ "delta": {}, "finish_reason": reason }] })
+            }
+            _ => continue, // Slow/Error already applied in the pre-pass
+        };
+        sse.push_str(&format!("data: {payload}\n\n"));
+    }
+    sse.push_str("data: [DONE]\n\n");
+
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    (headers, sse).into_response()
 }

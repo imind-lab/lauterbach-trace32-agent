@@ -1,0 +1,786 @@
+//! M3 Task 11: full-chain e2e — the real `trace32-agent --direct` binary
+//! driven over the NDJSON pipe, with a scripted OpenAI-compatible LLM stub
+//! (`tests/stub_llm.rs`) and the stub MCP broker (`examples/stub_mcp`). No
+//! hardware, no network beyond loopback.
+//!
+//! Scenarios (plan Task 11 Step 3):
+//! 1. prompt → tool card (running → completed + output block) → final text
+//!    → finish contract, in the reference `prompt_runner.py` frame order;
+//! 2. approval flow: a protected-address write parks on `permission.asked`,
+//!    `once` approves it, `always` memorizes and a later prompt skips the
+//!    dialog;
+//! 3. rejection: `reject` denies the tool and the turn finishes normally;
+//! 4. abort during a slow model response marks the message aborted;
+//! 5. a provider HTTP 500 closes the turn with an `[agent 错误]` part.
+
+// stub_llm.rs 自身带 `#![allow(dead_code)]`（两个消费者各用一半）。
+mod stub_llm;
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use stub_llm::{Chunk, ScriptedLlm, ScriptedTurn, SseScript};
+use tokio::sync::mpsc::{Receiver, Sender, channel};
+
+const READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The stub broker built with the examples (built before `cargo test` runs
+/// integration tests; `cargo test --test x` skips examples — see
+/// mcp_registry.rs for the same convention).
+fn stub_mcp_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/examples/stub_mcp")
+}
+
+fn tool_call(id: &str, name: &str, arguments: &str) -> Chunk {
+    Chunk::ToolCall {
+        id: id.to_string(),
+        name: name.to_string(),
+        arguments: arguments.to_string(),
+    }
+}
+
+/// A running backend: frame pump on a reader thread (real timeout on reads),
+/// temp workspace, scripted LLM and the stub broker wired via env.
+struct Backend {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    rx: Receiver<Value>,
+    /// Frames consumed-but-unmatched by `wait_for`, replayed by `next`.
+    /// `rust`: a `rest` round trip can complete before the turn's first event
+    /// frames arrive, so unmatched frames must never be dropped — the stage
+    /// assertions after it depend on them (a flaky failure under full-suite
+    /// load was traced to exactly this).
+    pending: VecDeque<Value>,
+    /// Kept as a lifecycle guard: the reader thread's JoinHandle is dropped
+    /// only when the backend goes away (tests do not join it explicitly).
+    #[allow(dead_code)]
+    reader: std::thread::JoinHandle<()>,
+    /// Kept alive so the scripted LLM server keeps serving until teardown.
+    #[allow(dead_code)]
+    llm: ScriptedLlm,
+    workspace: PathBuf,
+    next_id: u64,
+}
+
+impl Backend {
+    async fn spawn(script: SseScript, profile: &str) -> Self {
+        let llm = stub_llm::spawn_scripted_llm(script).await;
+
+        // Temp workspace with the mcpServers.json pointing at the stub broker.
+        let workspace = std::env::temp_dir().join(format!(
+            "t32_e2e_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let servers = workspace.join("mcpServers.json");
+        let stub_mcp = stub_mcp_bin();
+        assert!(
+            stub_mcp.exists(),
+            "examples 未构建：先跑全量 `cargo test`（{}）",
+            stub_mcp.display()
+        );
+        std::fs::write(
+            &servers,
+            serde_json::to_string_pretty(&json!({
+                "stub": {
+                    "transport": "stdio",
+                    "command": [stub_mcp.to_string_lossy().to_string()],
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_trace32-agent"))
+            .arg("--direct")
+            .env("TRACE32_MODEL", "probe")
+            .env("TRACE32_OPENAI_BASE_URL", format!("http://{}/v1", llm.addr))
+            .env("TRACE32_OPENAI_API_KEY", "local")
+            .env("T32_SERVERS", &servers)
+            .env("TRACE32_PROFILE", profile)
+            .env("HOME", &workspace)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx): (Sender<Value>, Receiver<Value>) = channel(128);
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                let Ok(frame) = serde_json::from_str::<Value>(line.trim()) else {
+                    continue;
+                };
+                if tx.blocking_send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut backend = Backend {
+            stdin: child.stdin.take().unwrap(),
+            child,
+            rx,
+            pending: VecDeque::new(),
+            reader,
+            llm,
+            workspace,
+            next_id: 100,
+        };
+        // Handshake (IF-1): hello then server.connected.
+        let hello = backend.next().await.expect("hello frame");
+        assert_eq!(hello["kind"], "hello", "首帧必须是 hello");
+        let connected = backend.next().await.expect("connected frame");
+        assert_eq!(
+            connected["frame"]["payload"]["type"], "server.connected",
+            "hello 后必须立即 server.connected"
+        );
+        backend
+    }
+
+    /// Read the next frame, replaying buffered (previously unmatched) frames
+    /// first, or fail on timeout.
+    ///
+    /// Order-sensitive: `wait_for`/`collect_until` must NOT use this for
+    /// matching (a lone unmatched pending frame would loop forever: pop →
+    /// unmatched → push back → pop …). They scan `pending` in place first and
+    /// only fall through to [`Self::next_pipe`].
+    async fn next(&mut self) -> Option<Value> {
+        if let Some(f) = self.pending.pop_front() {
+            return Some(f);
+        }
+        self.next_pipe().await
+    }
+
+    /// Read a raw frame from the pipe (timeouts on silence).
+    async fn next_pipe(&mut self) -> Option<Value> {
+        tokio::time::timeout(READ_TIMEOUT, self.rx.recv())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    fn frame_type(frame: &Value) -> &str {
+        frame
+            .get("frame")
+            .and_then(|f| f.get("payload"))
+            .and_then(|p| p.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    }
+
+    fn frame_props(frame: &Value) -> &Value {
+        &frame["frame"]["payload"]["properties"]
+    }
+
+    /// Read frames until `pred` matches; panics with `label` on timeout.
+    ///
+    /// Unmatched frames are **buffered** (never dropped) and replayed by
+    /// [`Backend::next`], so a fast turn finishing during a `rest` round trip
+    /// cannot steal frames from the stage assertions that follow. The pending
+    /// queue is scanned in place (match → remove), so an unmatched lone frame
+    /// cannot spin: matching falls through to a blocking pipe read.
+    async fn wait_for(&mut self, pred: impl Fn(&Value) -> bool, label: &str) -> Value {
+        loop {
+            if let Some(pos) = self.pending.iter().position(&pred) {
+                let frame = self.pending.remove(pos).unwrap();
+                if cfg!(debug_assertions) {
+                    let t = Self::frame_type(&frame);
+                    if t.starts_with("message.part")
+                        || t == "session.status"
+                        || t == "message.updated"
+                        || t == "permission.asked"
+                    {
+                        eprintln!(
+                            "[dbg][{label}] {t} {}",
+                            frame["frame"]["payload"]["properties"]
+                        );
+                    }
+                }
+                return frame;
+            }
+            let frame = self
+                .next_pipe()
+                .await
+                .unwrap_or_else(|| panic!("{label}: 帧流超时（后端无输出）"));
+            if cfg!(debug_assertions) {
+                let t = Self::frame_type(&frame);
+                if t.starts_with("message.part")
+                    || t == "session.status"
+                    || t == "message.updated"
+                    || t == "permission.asked"
+                {
+                    eprintln!(
+                        "[dbg][{label}] {t} {}",
+                        frame["frame"]["payload"]["properties"]
+                    );
+                }
+            }
+            if pred(&frame) {
+                return frame;
+            }
+            self.pending.push_back(frame);
+        }
+    }
+
+    /// Read frames until `pred` matches, returning **all** frames consumed in
+    /// order (the match included). Unlike [`Backend::wait_for`] these frames
+    /// are gone from the stream, which is the point: for a leading segment
+    /// whose internal order must be asserted (e.g. assistant before working),
+    /// collect once and assert on positions.
+    ///
+    /// Drains `pending` first (keeping arrival order), then blocks on the
+    /// pipe — every frame is consumed exactly once, so no spin is possible.
+    async fn collect_until(&mut self, pred: impl Fn(&Value) -> bool, label: &str) -> Vec<Value> {
+        let mut seen = Vec::new();
+        loop {
+            let frame = if let Some(f) = self.pending.pop_front() {
+                f
+            } else {
+                self.next_pipe()
+                    .await
+                    .unwrap_or_else(|| panic!("{label}: 帧流超时（后端无输出）"))
+            };
+            let hit = pred(&frame);
+            seen.push(frame);
+            if hit {
+                return seen;
+            }
+        }
+    }
+
+    /// A `rest` round trip with a unique id; returns the reply body.
+    async fn rest(&mut self, method: &str, path: &str, body: Value, label: &str) -> Value {
+        self.next_id += 1;
+        let id = self.next_id;
+        let frame = json!({
+            "kind": "rest", "id": id, "method": method, "path": path,
+            "query": {}, "body": body,
+        });
+        writeln!(self.stdin, "{frame}").expect("write rest frame");
+        let reply = self
+            .wait_for(
+                |f| f["kind"] == "rest_reply" && f["id"] == id,
+                &format!("{label}: rest_reply {method} {path}"),
+            )
+            .await;
+        assert_eq!(
+            reply["status"], 200,
+            "{label}: {method} {path} 期望 200，得到 {}: {}",
+            reply["status"], reply["body"]
+        );
+        reply["body"].clone()
+    }
+
+    /// Quit cleanly and reap the process.
+    fn finish(mut self) {
+        writeln!(self.stdin, "{}", json!({"kind":"quit"})).expect("write quit");
+        let status = self.child.wait().expect("wait child");
+        assert!(status.success(), "后端必须干净退出");
+        let _ = std::fs::remove_dir_all(&self.workspace);
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        // Best-effort: don't leave the child running if a test panics.
+        let _ = writeln!(self.stdin, "{}", json!({"kind":"quit"}));
+        let _ = self.child.kill();
+        let _ = std::fs::remove_dir_all(&self.workspace);
+    }
+}
+
+/// Text of a `message.part.updated` part (empty when not a text part).
+fn part_text(frame: &Value) -> String {
+    frame["frame"]["payload"]["properties"]["part"]["text"]
+        .as_str()
+        .unwrap_or("")
+        .to_string()
+}
+
+fn part_type(frame: &Value) -> &str {
+    frame["frame"]["payload"]["properties"]["part"]["type"]
+        .as_str()
+        .unwrap_or("")
+}
+
+fn is_part_event(frame: &Value) -> bool {
+    Backend::frame_type(frame) == "message.part.updated"
+}
+
+/// Stage-walk one full successful turn: each `wait_for` returns only after
+/// the previous stage, so the frame order itself is pinned.
+async fn open_session(b: &mut Backend, sid: &str) {
+    b.rest("POST", "/session", json!({"id": sid}), "create session")
+        .await;
+}
+
+async fn prompt(b: &mut Backend, sid: &str, text: &str) {
+    let body = b
+        .rest(
+            "POST",
+            &format!("/session/{sid}/message"),
+            json!({"text": text}),
+            "prompt",
+        )
+        .await;
+    assert_eq!(body["role"], "user", "prompt 回显 user 消息");
+}
+
+/// 回合收口尾部：assistant 完结帧 → status idle → session.idle。
+///
+/// 帧流是**单次消费**的（每个 `wait_for` 丢弃不匹配帧），所以「assistant
+/// time.completed」必须与同一帧上的其他检查（如 aborted）合成一个谓词，
+/// 见 [`assistant_done`]；这里只等收口尾部，不与任何前置断言抢帧。
+async fn wait_idle(b: &mut Backend, sid: &str, label: &str) {
+    b.wait_for(
+        |f| {
+            Backend::frame_type(f) == "session.status"
+                && Backend::frame_props(f)["status"]["type"] == "idle"
+        },
+        &format!("{label}: session.status idle"),
+    )
+    .await;
+    b.wait_for(
+        |f| Backend::frame_type(f) == "session.idle" && Backend::frame_props(f)["sessionID"] == sid,
+        &format!("{label}: session.idle"),
+    )
+    .await;
+}
+
+/// 等 assistant 消息完结帧（`message.updated` + role=assistant +
+/// `time.completed`）。`extra` 是同一帧上的附加检查（如
+/// `error.state == "aborted"`）——串行两个 wait_for 盯同一帧会因帧流单次
+/// 消费而永远等不到第二个。
+async fn assistant_done(b: &mut Backend, label: &str, extra: impl Fn(&Value) -> bool) -> Value {
+    b.wait_for(
+        |f| {
+            Backend::frame_type(f) == "message.updated"
+                && f["frame"]["payload"]["properties"]["info"]["role"] == "assistant"
+                && f["frame"]["payload"]["properties"]["info"]["time"]["completed"].is_number()
+                && extra(f)
+        },
+        &format!("{label}: assistant time.completed"),
+    )
+    .await
+}
+
+/// 完整收口契约（正常路径）：完结帧 → idle 尾部。
+async fn finish_contract(b: &mut Backend, sid: &str, label: &str) {
+    assistant_done(b, label, |_| true).await;
+    wait_idle(b, sid, label).await;
+}
+
+// ------------------------------------------------------------- 场景 1
+
+/// 轮1 tool_call(get_state) → 轮2 text。帧序按参考 prompt_runner.py：
+/// working → assistant → ⏳ 占位 → 🤔 → tool running → completed + 输出块
+/// → 终文本 → 收口契约。
+#[tokio::test]
+async fn prompt_drives_tool_card_to_completion() {
+    let script = SseScript {
+        turns: vec![
+            ScriptedTurn {
+                chunks: vec![
+                    tool_call("call_get", "get_state", "{}"),
+                    Chunk::Finish("tool_calls"),
+                ],
+            },
+            ScriptedTurn {
+                chunks: vec![
+                    Chunk::Text("目标已停止，状态读取正常。"),
+                    Chunk::Finish("stop"),
+                ],
+            },
+        ],
+    };
+    let mut b = Backend::spawn(script, "full").await;
+    open_session(&mut b, "ses_a").await;
+    prompt(&mut b, "ses_a", "读一下状态").await; // 触发第一回合
+
+    // 前导段（assistant → working → ⏳ 占位）一次收集后做位置断言：参考
+    // prompt_runner.py:113-116 先建 assistant 消息再置 working，顺序不能反。
+    // collect_until 保留全部前导帧，跨帧顺序在此钉死（wait_for 单帧配对
+    // 无法表达「先于」关系）。
+    let is_assistant = |f: &Value| {
+        Backend::frame_type(f) == "message.updated"
+            && f["frame"]["payload"]["properties"]["info"]["role"] == "assistant"
+    };
+    let is_working = |f: &Value| {
+        Backend::frame_type(f) == "session.status"
+            && Backend::frame_props(f)["status"]["type"] == "working"
+    };
+    let seen = b
+        .collect_until(
+            |f| is_part_event(f) && part_text(f).starts_with('⏳'),
+            "占位 ⏳",
+        )
+        .await;
+    let a = seen
+        .iter()
+        .position(is_assistant)
+        .expect("前导段必须含 assistant message.updated");
+    let w = seen
+        .iter()
+        .position(is_working)
+        .expect("前导段必须含 working");
+    assert!(
+        a < w,
+        "assistant 消息必须先于 working（参考 prompt_runner.py）"
+    );
+
+    // 阶段序严格推进（每个 wait_for 都在上一阶段之后返回）。
+    b.wait_for(
+        |f| is_part_event(f) && part_text(f).starts_with('🤔'),
+        "占位 🤔",
+    )
+    .await;
+    b.wait_for(
+        |f| {
+            is_part_event(f)
+                && part_type(f) == "tool"
+                && f["frame"]["payload"]["properties"]["part"]["tool"] == " get_state"
+                && f["frame"]["payload"]["properties"]["part"]["state"]["status"] == "running"
+        },
+        "tool running",
+    )
+    .await;
+    b.wait_for(
+        |f| {
+            is_part_event(f)
+                && part_type(f) == "tool"
+                && f["frame"]["payload"]["properties"]["part"]["state"]["status"] == "completed"
+        },
+        "tool completed",
+    )
+    .await;
+    // 输出块：独立 fenced text part，插在工具 part 之后。
+    b.wait_for(
+        |f| is_part_event(f) && part_text(f).starts_with("```"),
+        "tool 输出块",
+    )
+    .await;
+    b.wait_for(
+        |f| is_part_event(f) && part_text(f).contains("目标已停止"),
+        "最终文本",
+    )
+    .await;
+    prompt(&mut b, "ses_a", "继续").await; // 触发回合（上面的断言是后台回合的事件）
+    finish_contract(&mut b, "ses_a", "场景 1").await;
+
+    b.finish();
+}
+
+// ------------------------------------------------------------- 场景 2
+
+/// 三次 prompt：once 批准 → always 永久记忆 → 第三次不再弹窗直接执行。
+#[tokio::test]
+async fn approval_flow_once_and_always() {
+    let script = SseScript {
+        turns: vec![
+            // 0: once
+            ScriptedTurn {
+                chunks: vec![
+                    tool_call(
+                        "call_w1",
+                        "write_memory_typed",
+                        r#"{"address":"D:0x08000000","type":1}"#,
+                    ),
+                    Chunk::Finish("tool_calls"),
+                ],
+            },
+            ScriptedTurn {
+                chunks: vec![
+                    Chunk::Text("已批准写入 Flash 保护区。"),
+                    Chunk::Finish("stop"),
+                ],
+            },
+            // 2: always
+            ScriptedTurn {
+                chunks: vec![
+                    tool_call(
+                        "call_w2",
+                        "write_memory_typed",
+                        r#"{"address":"D:0x08000000","type":1}"#,
+                    ),
+                    Chunk::Finish("tool_calls"),
+                ],
+            },
+            ScriptedTurn {
+                chunks: vec![
+                    Chunk::Text("已记住，下一次不再询问。"),
+                    Chunk::Finish("stop"),
+                ],
+            },
+            // 4: 记忆生效 — 直接执行
+            ScriptedTurn {
+                chunks: vec![
+                    tool_call(
+                        "call_w3",
+                        "write_memory_typed",
+                        r#"{"address":"D:0x08000000","type":1}"#,
+                    ),
+                    Chunk::Finish("tool_calls"),
+                ],
+            },
+            ScriptedTurn {
+                chunks: vec![Chunk::Text("第三次直接写。"), Chunk::Finish("stop")],
+            },
+            // 兜底：文本收尾（越界钳制到最后一轮）
+            ScriptedTurn {
+                chunks: vec![Chunk::Text("收尾。"), Chunk::Finish("stop")],
+            },
+        ],
+    };
+    let mut b = Backend::spawn(script, "full").await;
+    open_session(&mut b, "ses_b").await;
+
+    // --- 第一次：once ---
+    prompt(&mut b, "ses_b", "写 Flash 保护区").await;
+    let asked = b
+        .wait_for(
+            |f| {
+                Backend::frame_type(f) == "permission.asked"
+                    && Backend::frame_props(f)["permission"] == "write_memory_typed"
+            },
+            "permission.asked(once)",
+        )
+        .await;
+    let rid = Backend::frame_props(&asked)["id"]
+        .as_str()
+        .expect("rid")
+        .to_string();
+    assert!(rid.starts_with("per_"), "审批 id 必须 per_ 前缀");
+    assert_eq!(Backend::frame_props(&asked)["sessionID"], "ses_b");
+    b.rest(
+        "POST",
+        &format!("/permission/{rid}/reply"),
+        json!({"reply":"once"}),
+        "reply once",
+    )
+    .await;
+    // 工具执行并收口。
+    b.wait_for(
+        |f| {
+            is_part_event(f)
+                && part_type(f) == "tool"
+                && f["frame"]["payload"]["properties"]["part"]["state"]["status"] == "completed"
+        },
+        "once: tool completed",
+    )
+    .await;
+    b.wait_for(
+        |f| is_part_event(f) && part_text(f).contains("已批准写入"),
+        "once: 最终文本",
+    )
+    .await;
+    finish_contract(&mut b, "ses_b", "once").await;
+
+    // --- 第二次：always ---
+    prompt(&mut b, "ses_b", "再写一次").await;
+    let asked = b
+        .wait_for(
+            |f| {
+                Backend::frame_type(f) == "permission.asked"
+                    && Backend::frame_props(f)["permission"] == "write_memory_typed"
+            },
+            "permission.asked(always)",
+        )
+        .await;
+    let rid = Backend::frame_props(&asked)["id"]
+        .as_str()
+        .expect("rid")
+        .to_string();
+    b.rest(
+        "POST",
+        &format!("/permission/{rid}/reply"),
+        json!({"reply":"always"}),
+        "reply always",
+    )
+    .await;
+    b.wait_for(
+        |f| is_part_event(f) && part_text(f).contains("已记住"),
+        "always: 最终文本",
+    )
+    .await;
+    finish_contract(&mut b, "ses_b", "always").await;
+
+    // --- 第三次：记忆生效，不再弹窗 ---
+    prompt(&mut b, "ses_b", "第三次写").await;
+    // 全程监视到收口：不得出现 permission.asked，且工具必须直接跑完。
+    // 不能用 wait_for(tool completed) 前置——若实现有 bug 弹了窗，asked 帧
+    // 会被它吞掉造成假阴性；必须在一轮循环里同时收集两个信号。
+    let mut saw_asked = false;
+    let mut saw_completed_tool = false;
+    loop {
+        let frame = b
+            .next()
+            .await
+            .unwrap_or_else(|| panic!("memorized: 帧流超时"));
+        if Backend::frame_type(&frame) == "permission.asked" {
+            saw_asked = true;
+        }
+        if is_part_event(&frame)
+            && part_type(&frame) == "tool"
+            && frame["frame"]["payload"]["properties"]["part"]["state"]["status"] == "completed"
+        {
+            saw_completed_tool = true;
+        }
+        if Backend::frame_type(&frame) == "session.idle" {
+            break;
+        }
+    }
+    assert!(saw_completed_tool, "记忆生效后工具必须直接执行完成");
+    assert!(!saw_asked, "always 记忆后不得再弹审批");
+    b.finish();
+}
+
+// ------------------------------------------------------------- 场景 3
+
+/// reject：工具被拒（不执行），模型另寻只读路径，回合正常收口。
+#[tokio::test]
+async fn rejection_flow_model_reroutes() {
+    let script = SseScript {
+        turns: vec![
+            ScriptedTurn {
+                chunks: vec![
+                    tool_call(
+                        "call_r1",
+                        "write_memory_typed",
+                        r#"{"address":"D:0x08000000","type":1}"#,
+                    ),
+                    Chunk::Finish("tool_calls"),
+                ],
+            },
+            ScriptedTurn {
+                chunks: vec![
+                    Chunk::Text("写保护区被拒绝，改为只读检查：读 0x08000000。"),
+                    Chunk::Finish("stop"),
+                ],
+            },
+            ScriptedTurn {
+                chunks: vec![Chunk::Text("收尾。"), Chunk::Finish("stop")],
+            },
+        ],
+    };
+    let mut b = Backend::spawn(script, "full").await;
+    open_session(&mut b, "ses_c").await;
+
+    prompt(&mut b, "ses_c", "试着写 Flash").await;
+    let asked = b
+        .wait_for(
+            |f| {
+                Backend::frame_type(f) == "permission.asked"
+                    && Backend::frame_props(f)["permission"] == "write_memory_typed"
+            },
+            "permission.asked(reject)",
+        )
+        .await;
+    let rid = Backend::frame_props(&asked)["id"]
+        .as_str()
+        .expect("rid")
+        .to_string();
+    b.rest(
+        "POST",
+        &format!("/permission/{rid}/reply"),
+        json!({"reply":"reject"}),
+        "reply reject",
+    )
+    .await;
+    // 工具卡片仍会收口（adk 用 NotRun answer 回答模型），但最终文本改走只读。
+    b.wait_for(
+        |f| is_part_event(f) && part_text(f).contains("改为只读检查"),
+        "reject: 模型改路后的文本",
+    )
+    .await;
+    finish_contract(&mut b, "ses_c", "reject").await;
+    b.finish();
+}
+
+// ------------------------------------------------------------- 场景 4
+
+/// abort：模型响应被拖慢 800ms，回合中 abort → 立即 aborted:true，
+/// 消息标记 aborted 并完整收口。
+#[tokio::test]
+async fn abort_during_slow_turn_marks_aborted() {
+    let script = SseScript {
+        turns: vec![
+            ScriptedTurn {
+                chunks: vec![
+                    Chunk::Slow(800),
+                    Chunk::Text("太慢了"),
+                    Chunk::Finish("stop"),
+                ],
+            },
+            ScriptedTurn {
+                chunks: vec![Chunk::Text("收尾。"), Chunk::Finish("stop")],
+            },
+        ],
+    };
+    let mut b = Backend::spawn(script, "full").await;
+    open_session(&mut b, "ses_d").await;
+
+    prompt(&mut b, "ses_d", "慢慢回答").await;
+    // 等回合进入 model wait（🤔 已发）。
+    b.wait_for(
+        |f| is_part_event(f) && part_text(f).starts_with('🤔'),
+        "abort: 占位 🤔",
+    )
+    .await;
+    let body = b
+        .rest("POST", "/session/ses_d/abort", json!({}), "abort")
+        .await;
+    assert_eq!(body["aborted"], true, "有在飞回合必须立即回 aborted:true");
+
+    // 取消收口：⏹ 文本 + aborted 完结帧（completed 与 error.state 在同一
+    // 帧上，必须合成一个谓词——帧流单次消费）+ 收口尾部。
+    b.wait_for(
+        |f| is_part_event(f) && part_text(f).contains("⏹ 已取消"),
+        "abort: 已取消文本",
+    )
+    .await;
+    assistant_done(&mut b, "abort", |f| {
+        f["frame"]["payload"]["properties"]["info"]["error"]["state"] == "aborted"
+    })
+    .await;
+    wait_idle(&mut b, "ses_d", "abort").await;
+    b.finish();
+}
+
+// ------------------------------------------------------------- 场景 5
+
+/// provider 500：回合以 [agent 错误] part（error=true）收口。
+#[tokio::test]
+async fn llm_error_closes_turn_with_error_part() {
+    let script = SseScript {
+        turns: vec![ScriptedTurn {
+            chunks: vec![Chunk::Error],
+        }],
+    };
+    let mut b = Backend::spawn(script, "full").await;
+    open_session(&mut b, "ses_e").await;
+
+    prompt(&mut b, "ses_e", "触发错误").await;
+    b.wait_for(
+        |f| {
+            is_part_event(f)
+                && part_type(f) == "text"
+                && part_text(f).contains("[agent 错误]")
+                && f["frame"]["payload"]["properties"]["part"]["error"] == true
+        },
+        "llm error part",
+    )
+    .await;
+    finish_contract(&mut b, "ses_e", "llm error").await;
+    b.finish();
+}

@@ -27,3 +27,4 @@ path = "src/bin/trace32-cli.rs"
 [dev-dependencies]
 axum = "0.8"
 rmcp = { version = "3", features = ["server", "transport-io"] }
+tokio = { version = "1.54.1", features = ["sync", "time", "macros", "rt-multi-thread"] }
