@@ -1,6 +1,7 @@
 //! Safety tiering: profile, regions, category, tiering.
 
 pub mod category;
+pub mod hitl;
 pub mod policy;
 pub mod regions;
 pub mod tiering;

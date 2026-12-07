@@ -17,7 +17,7 @@ pub mod permission;
 pub mod providers;
 pub mod sessions;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -33,11 +33,20 @@ pub struct Core {
     pub messages: Mutex<BTreeMap<String, Vec<Value>>>,
     pub parts: Mutex<BTreeMap<String, Vec<Value>>>,
     pub tx: tokio::sync::mpsc::Sender<Value>,
+    /// Pending HITL approvals: rid → oneshot the TUI reply lands on (Task 8).
+    pub pending_perm: Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>,
+    /// rid → the `permission.asked` payload (for the reply envelope/list).
+    pub pending_perm_meta: Mutex<HashMap<String, Value>>,
+    /// Tool names the user "always" approved (session-lifetime memory).
+    pub always_allowed: Mutex<BTreeSet<String>>,
 }
 
 impl Core {
     pub fn new(settings: crate::config::Config, tx: tokio::sync::mpsc::Sender<Value>) -> Self {
         Self {
+            pending_perm: Mutex::new(HashMap::new()),
+            pending_perm_meta: Mutex::new(HashMap::new()),
+            always_allowed: Mutex::new(BTreeSet::new()),
             settings,
             sessions: Mutex::new(BTreeMap::new()),
             messages: Mutex::new(BTreeMap::new()),
@@ -87,9 +96,9 @@ pub async fn handle_rest(
         ("POST", ["session", sid, "prompt"]) => sessions::session_prompt(core, sid, body),
         ("POST", ["session", _, "abort"]) => sessions::session_abort(),
         ("GET", ["session", _, "todo" | "diff" | "children"]) => sessions::empty_list(),
-        ("GET", ["permission"]) => permission::permission_list(),
-        ("POST", ["permission", _]) => permission::permission_reply(body),
-        ("POST", ["permission", _, "reply"]) => permission::permission_reply(body),
+        ("GET", ["permission"]) => permission::permission_list(core),
+        ("POST", ["permission", rid]) => permission::permission_reply(core, rid, body),
+        ("POST", ["permission", rid, "reply"]) => permission::permission_reply(core, rid, body),
         _ => (
             404,
             json!({ "error": format!("no route: {method} {path}") }),
