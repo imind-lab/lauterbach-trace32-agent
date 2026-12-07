@@ -171,7 +171,7 @@ pub fn finished_state(prev: &Value, name: &str, args: Option<&str>, out: &str) -
 // ---------------------------------------------------------------- PartStream
 
 /// Publish callback: event type + payload (drops `{"part": ...}` wrapping).
-type Publish = Arc<dyn Fn(&str, Value) + Send + Sync>;
+pub type Publish = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
 /// Streaming model of one assistant message's parts.
 pub struct PartStream {
@@ -356,6 +356,28 @@ impl PartStream {
             self.open = Some(part.clone());
         }
         self.parts.lock().unwrap().push(part.clone());
+        (self.publish)("message.part.updated", json!({ "part": part }));
+    }
+
+    /// Replace the stored copy of `part` (matched by id) and publish the
+    /// update. The Python original mutates the list element in place (parts.py
+    /// `prev["state"] = ...`); Rust clones break that aliasing, so the
+    /// finished tool state must be written back explicitly or a later
+    /// `GET /session/<sid>/message` hydrates a stale running state.
+    pub fn update_part(&mut self, part: &Value) {
+        let id = part.get("id").and_then(Value::as_str).unwrap_or("");
+        if id.is_empty() {
+            return;
+        }
+        {
+            let mut parts = self.parts.lock().unwrap();
+            if let Some(p) = parts
+                .iter_mut()
+                .find(|p| p.get("id").and_then(Value::as_str) == Some(id))
+            {
+                *p = part.clone();
+            }
+        }
         (self.publish)("message.part.updated", json!({ "part": part }));
     }
 
@@ -667,6 +689,36 @@ mod tests {
         assert_eq!(tp.take("call2", "go").unwrap()["id"], "p2");
         assert_eq!(tp.take("", "go").unwrap()["id"], "p3");
         assert!(tp.take("", "go").is_none());
+    }
+
+    // 7) update_part：按 id 写回 parts 表 + publish（Python 列表元素别名在
+    //    Rust 克隆语义下必须显式写回，否则 GET /message 读到过期的 running 态）
+    #[test]
+    fn update_part_writes_back_and_publishes() {
+        let parts = Arc::new(Mutex::new(vec![json!({
+            "id": "prt_00000000000000001", "messageID": "m1", "sessionID": "ses1",
+            "type": "tool", "state": {"status": "running"},
+        })]));
+        let (log, publish) = recorder();
+        let mut s = stream("m1", parts.clone(), publish);
+        let done = json!({
+            "id": "prt_00000000000000001", "messageID": "m1", "sessionID": "ses1",
+            "type": "tool", "state": {"status": "completed", "output": "ok"},
+        });
+        s.update_part(&done);
+        {
+            let parts = parts.lock().unwrap();
+            assert_eq!(parts[0]["state"]["status"], "completed");
+            assert_eq!(parts[0]["state"]["output"], "ok");
+            assert_eq!(parts.len(), 1, "写回不得增删条目");
+        }
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log.iter()
+                .filter(|(t, _)| t == "message.part.updated")
+                .count(),
+            1
+        );
     }
 
     // 纯函数其余：tool_input / fence_for / tool_state_running / close 幂等

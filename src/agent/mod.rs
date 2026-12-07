@@ -34,6 +34,12 @@ impl AgentRuntime {
     pub async fn close_all(&self) {
         crate::mcp::registry::close_all(&self.toolsets).await;
     }
+
+    /// Point the HITL handler at the session currently running a turn
+    /// (approval requests carry no session id; Task 8 ruling).
+    pub fn set_session(&self, sid: &str) {
+        self._hitl.set_session(sid);
+    }
 }
 
 /// Wire an OpenAI-compatible model, policy, HITL handler and toolsets into a

@@ -273,6 +273,23 @@ pub async fn run_server() -> i32 {
             }
         }
     }
+    // M3 Task 10: graceful shutdown — cancel in-flight turns (each turn
+    // finishes its own aborted-message contract via the token's `select!`
+    // branch), then close every tool connection. The pump drains whatever the
+    // turns still publish; the process exits right after.
+    {
+        let running = core.running.lock().unwrap();
+        for (sid, t) in running.iter() {
+            eprintln!("[direct] shutdown: cancel turn {sid}");
+            t.cancel();
+        }
+    }
+    let runtimes: Vec<Arc<crate::agent::AgentRuntime>> =
+        core.agents.lock().unwrap().values().cloned().collect();
+    for rt in &runtimes {
+        rt.close_all().await;
+    }
+
     // Signal the pump (it drains what is still queued), then wait for it.
     let _ = exit_tx.send(true);
     let _ = pump.await;

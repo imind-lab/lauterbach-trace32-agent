@@ -11,6 +11,10 @@
 
 use serde_json::{Value, json};
 
+use std::sync::Arc;
+
+use tokio_util::sync::CancellationToken;
+
 use crate::direct::shape;
 use crate::direct::shape::{MODEL_ID, PROVIDER_ID};
 
@@ -179,18 +183,53 @@ pub fn session_update(core: &Core, sid: &str, body: &Value) -> (u16, Value) {
 }
 
 /// `GET /session/<sid>/message` — `[{"info": <v1 Message>, "parts": [...]}]`.
+/// Parts come from the part table (aligned with the reference
+/// `_session_messages`), so streamed assistant parts survive re-hydration.
 pub fn session_messages(core: &Core, sid: &str) -> (u16, Value) {
     let messages = core.messages.lock().unwrap();
+    let parts = core.parts.lock().unwrap();
     let list = messages.get(sid).cloned().unwrap_or_default();
-    (200, Value::Array(list))
+    let out: Vec<Value> = list
+        .into_iter()
+        .map(|info| {
+            let pid = info.get("id").and_then(Value::as_str).unwrap_or("");
+            let ps = parts
+                .get(pid)
+                .map(|c| c.lock().unwrap().clone())
+                .unwrap_or_default();
+            json!({ "info": info, "parts": ps })
+        })
+        .collect();
+    (200, Value::Array(out))
 }
 
 /// `POST /session/<sid>/{prompt,message}` — record a user message; empty text
-/// → 400 (IF-9). M1 does not drive an LLM.
-pub fn session_prompt(core: &Core, sid: &str, body: &Value) -> (u16, Value) {
+/// → 400 (IF-9).
+///
+/// M3 Task 10: with a configured model the turn is spawned as a background
+/// task (`run_turn`); without one, a `/connect` guide is published and the
+/// session idles without recording anything (reference `_reject_no_model` —
+/// an unconfigured model is a guide, not an error). A prompt while the same
+/// session already has an in-flight turn echoes the user message but does not
+/// spawn a second turn (busy guard, stderr audit line).
+pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, Value) {
     let text = extract_prompt_text(body);
     if text.is_empty() {
         return (400, json!({ "error": "empty prompt" }));
+    }
+    if !core.settings.model_configured() {
+        // 未配置模型：不落 user/assistant 消息、不建 agent —— 弹 /connect
+        // 引导后直接 idle（不挂起）。
+        core.publish(
+            "tui.command.execute",
+            json!({ "command": "provider.connect" }),
+        );
+        core.publish(
+            "session.status",
+            json!({ "sessionID": sid, "status": { "type": "idle" } }),
+        );
+        core.publish("session.idle", json!({ "sessionID": sid }));
+        return (200, json!({ "ok": true }));
     }
     {
         let mut sessions = core.sessions.lock().unwrap();
@@ -219,13 +258,17 @@ pub fn session_prompt(core: &Core, sid: &str, body: &Value) -> (u16, Value) {
         "text": text,
     });
 
-    let entry = json!({ "info": user_info.clone(), "parts": [part.clone()] });
+    // 消息记录 info-only；parts 走 part 表（对齐参考 _session_messages）。
     core.messages
         .lock()
         .unwrap()
         .entry(sid.to_string())
         .or_default()
-        .push(entry);
+        .push(user_info.clone());
+    core.parts.lock().unwrap().insert(
+        user_id.clone(),
+        Arc::new(std::sync::Mutex::new(vec![part.clone()])),
+    );
 
     core.publish("message.updated", json!({ "info": user_info.clone() }));
     core.publish("message.part.updated", json!({ "part": part }));
@@ -248,12 +291,41 @@ pub fn session_prompt(core: &Core, sid: &str, body: &Value) -> (u16, Value) {
         })
     };
     core.publish("session.updated", json!({ "sessionID": sid, "info": info }));
+
+    // 在飞回合：回显但不 spawn（stderr 是审计通道，TUI 侧落 direct.log）。
+    {
+        let running = core.running.lock().unwrap();
+        if running.contains_key(sid) {
+            eprintln!("[direct] turn busy {sid}");
+            return (200, user_info);
+        }
+    }
+    let token = CancellationToken::new();
+    core.running.lock().unwrap().insert(sid.to_string(), token);
+    tokio::spawn(crate::agent::events::run_turn(
+        core.clone(),
+        sid.to_string(),
+        text,
+    ));
     (200, user_info)
 }
 
-/// `POST /session/<sid>/abort` — M1 has no running turns; always idle.
-pub fn session_abort() -> (u16, Value) {
-    (200, json!({ "ok": true, "aborted": false }))
+/// `POST /session/<sid>/abort` — cancel the in-flight turn (opencode abort
+/// semantics; the TUI sends this on Esc / leaving the session). The turn
+/// finishes with its own aborted-message contract; no turn → idempotent
+/// `aborted:false`.
+pub fn session_abort(core: &Core, sid: &str) -> (u16, Value) {
+    let cancelled = core
+        .running
+        .lock()
+        .unwrap()
+        .get(sid)
+        .map(|t| {
+            t.cancel();
+            true
+        })
+        .unwrap_or(false);
+    (200, json!({ "ok": true, "aborted": cancelled }))
 }
 
 /// `GET /session/<sid>/{todo,diff,children}` — M1 empty lists (IF-9).

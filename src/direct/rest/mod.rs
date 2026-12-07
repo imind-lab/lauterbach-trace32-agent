@@ -22,16 +22,22 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
+use tokio_util::sync::CancellationToken;
+
 use crate::direct::shape;
 
 /// Shared in-memory backend state (M1: no persistence; M3: settings-driven
 /// agent). `parts` is the M3 part table (Task 7/10 populate it; no disk
-/// persistence in M3). `tx` carries every wire frame the pump writes.
+/// persistence in M3) — keyed by message id, each message owning an
+/// inner `Arc<Mutex<Vec>>` cell so a `PartStream` can hold it by handle.
+/// `tx` carries every wire frame the pump writes. `agents` caches one
+/// `AgentRuntime` per sid; `running` tracks the in-flight turn per sid with
+/// its cancellation token (both Task 10).
 pub struct Core {
     pub settings: crate::config::Config,
     pub sessions: Mutex<BTreeMap<String, Value>>,
     pub messages: Mutex<BTreeMap<String, Vec<Value>>>,
-    pub parts: Mutex<BTreeMap<String, Vec<Value>>>,
+    pub parts: Mutex<BTreeMap<String, Arc<Mutex<Vec<Value>>>>>,
     pub tx: tokio::sync::mpsc::Sender<Value>,
     /// Pending HITL approvals: rid → oneshot the TUI reply lands on (Task 8).
     pub pending_perm: Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>,
@@ -39,6 +45,10 @@ pub struct Core {
     pub pending_perm_meta: Mutex<HashMap<String, Value>>,
     /// Tool names the user "always" approved (session-lifetime memory).
     pub always_allowed: Mutex<BTreeSet<String>>,
+    /// Lazily assembled agent runtimes, cached per session (Task 10).
+    pub agents: Mutex<BTreeMap<String, Arc<crate::agent::AgentRuntime>>>,
+    /// In-flight turns: sid → cancellation token (Task 10).
+    pub running: Mutex<BTreeMap<String, CancellationToken>>,
 }
 
 impl Core {
@@ -51,6 +61,8 @@ impl Core {
             sessions: Mutex::new(BTreeMap::new()),
             messages: Mutex::new(BTreeMap::new()),
             parts: Mutex::new(BTreeMap::new()),
+            agents: Mutex::new(BTreeMap::new()),
+            running: Mutex::new(BTreeMap::new()),
             tx,
         }
     }
@@ -92,9 +104,9 @@ pub async fn handle_rest(
         ("GET", ["session", sid]) => sessions::session_get(core, sid),
         ("PATCH", ["session", sid]) => sessions::session_update(core, sid, body),
         ("GET", ["session", sid, "message"]) => sessions::session_messages(core, sid),
-        ("POST", ["session", sid, "message"]) => sessions::session_prompt(core, sid, body),
-        ("POST", ["session", sid, "prompt"]) => sessions::session_prompt(core, sid, body),
-        ("POST", ["session", _, "abort"]) => sessions::session_abort(),
+        ("POST", ["session", sid, "message"]) => sessions::session_prompt(core, sid, body).await,
+        ("POST", ["session", sid, "prompt"]) => sessions::session_prompt(core, sid, body).await,
+        ("POST", ["session", sid, "abort"]) => sessions::session_abort(core, sid),
         ("GET", ["session", _, "todo" | "diff" | "children"]) => sessions::empty_list(),
         ("GET", ["permission"]) => permission::permission_list(core),
         ("POST", ["permission", rid]) => permission::permission_reply(core, rid, body),
@@ -137,6 +149,13 @@ mod tests {
     fn core(settings: Config) -> Arc<Core> {
         let (tx, _rx) = tokio::sync::mpsc::channel(1024);
         Arc::new(Core::new(settings, tx))
+    }
+
+    /// Core with the event channel kept so tests can assert the published
+    /// frame sequence.
+    fn core_with_rx(settings: Config) -> (Arc<Core>, tokio::sync::mpsc::Receiver<Value>) {
+        let (tx, rx) = tokio::sync::mpsc::channel(1024);
+        (Arc::new(Core::new(settings, tx)), rx)
     }
 
     #[tokio::test]
@@ -270,6 +289,7 @@ mod tests {
     async fn session_message_and_permission_shapes() {
         let c = core(cfg(None, "openai"));
         handle_rest(&c, "POST", "/session", &json!({}), &json!({"id":"ses_b"})).await;
+        // 无模型：post message 走未配置引导（{ok:true}），不落消息。
         let (st, reply) = handle_rest(
             &c,
             "POST",
@@ -279,15 +299,13 @@ mod tests {
         )
         .await;
         assert_eq!(st, 200);
-        assert_eq!(reply["role"], "user");
+        assert_eq!(reply["ok"], true);
 
         let (st, msgs) =
             handle_rest(&c, "GET", "/session/ses_b/message", &json!({}), &json!({})).await;
         assert_eq!(st, 200);
         let arr = msgs.as_array().unwrap();
-        assert_eq!(arr.len(), 1);
-        assert!(arr[0]["info"].is_object());
-        assert!(arr[0]["parts"].is_array());
+        assert_eq!(arr.len(), 0, "未配置模型不得落任何消息");
 
         let (st, status) = handle_rest(&c, "GET", "/session/status", &json!({}), &json!({})).await;
         assert_eq!(st, 200);
@@ -312,5 +330,115 @@ mod tests {
         .await;
         assert_eq!(st, 200);
         assert_eq!(rep["reply"], "always");
+    }
+
+    // ---- Task 10: 模型未配置引导 / busy 防重入 / abort ----
+
+    /// 未配置模型：不落任何消息，弹 /connect 引导后立即 idle（对齐参考
+    /// `_reject_no_model` —— 未配置只是还没配置，不是错误）。
+    #[tokio::test]
+    async fn prompt_without_model_emits_connect_guide_idle() {
+        let (c, mut rx) = core_with_rx(cfg(None, "openai"));
+        let (st, b) = handle_rest(
+            &c,
+            "POST",
+            "/session/ses_m/message",
+            &json!({}),
+            &json!({"text":"hi"}),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(b["ok"], true);
+
+        let mut saw_connect = false;
+        let mut saw_status_idle = false;
+        let mut saw_idle = false;
+        while let Ok(f) = rx.try_recv() {
+            match f["frame"]["payload"]["type"].as_str() {
+                Some("tui.command.execute") => {
+                    assert_eq!(
+                        f["frame"]["payload"]["properties"]["command"],
+                        "provider.connect"
+                    );
+                    saw_connect = true;
+                }
+                Some("session.status") => {
+                    assert_eq!(
+                        f["frame"]["payload"]["properties"]["status"]["type"],
+                        "idle"
+                    );
+                    saw_status_idle = true;
+                }
+                Some("session.idle") => {
+                    assert_eq!(f["frame"]["payload"]["properties"]["sessionID"], "ses_m");
+                    saw_idle = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_connect, "必须发布 tui.command.execute provider.connect");
+        assert!(saw_status_idle && saw_idle, "必须立即回到 idle");
+
+        // 不落 user/assistant 消息、不建 agent。
+        let (_, msgs) =
+            handle_rest(&c, "GET", "/session/ses_m/message", &json!({}), &json!({})).await;
+        assert_eq!(msgs.as_array().unwrap().len(), 0);
+        assert!(c.agents.lock().unwrap().is_empty(), "不得建 agent");
+        assert!(c.running.lock().unwrap().is_empty(), "不得 spawn 回合");
+    }
+
+    /// 同一会话已有在飞回合：仍回显 user 消息，但不再 spawn 第二个回合
+    /// （stderr 审计行 `[direct] turn busy {sid}`，TUI 侧可见于 direct.log）。
+    #[tokio::test]
+    async fn prompt_twice_busy_does_not_spawn_second_turn() {
+        let (c, _rx) = core_with_rx(cfg(Some("probe-model"), "openai"));
+        c.running
+            .lock()
+            .unwrap()
+            .insert("ses_b".to_string(), CancellationToken::new());
+        for _ in 0..2 {
+            let (st, b) = handle_rest(
+                &c,
+                "POST",
+                "/session/ses_b/message",
+                &json!({}),
+                &json!({"text":"hi"}),
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert_eq!(b["role"], "user", "busy 时仍回显 user 消息");
+        }
+        assert_eq!(
+            c.running.lock().unwrap().len(),
+            1,
+            "busy 时不得 spawn 第二个回合"
+        );
+        let (_, msgs) =
+            handle_rest(&c, "GET", "/session/ses_b/message", &json!({}), &json!({})).await;
+        let arr = msgs.as_array().unwrap();
+        assert_eq!(arr.len(), 2, "每次 prompt 都回显一条");
+        // 回显 wire 形状：info 是 v1 消息、parts 走 part 表。
+        assert_eq!(arr[0]["info"]["role"], "user");
+        assert_eq!(arr[0]["parts"][0]["text"], "hi");
+    }
+
+    /// abort：无在飞回合 → aborted=false；有 → cancel 并回 true。
+    #[tokio::test]
+    async fn abort_without_turn_reports_false() {
+        let c = core(cfg(None, "openai"));
+        let (st, b) = handle_rest(&c, "POST", "/session/ses_x/abort", &json!({}), &json!({})).await;
+        assert_eq!(st, 200);
+        assert_eq!(b["ok"], true);
+        assert_eq!(b["aborted"], false);
+
+        let tok = CancellationToken::new();
+        c.running
+            .lock()
+            .unwrap()
+            .insert("ses_y".to_string(), tok.clone());
+        let (st, b) = handle_rest(&c, "POST", "/session/ses_y/abort", &json!({}), &json!({})).await;
+        assert_eq!(st, 200);
+        assert_eq!(b["aborted"], true);
+        assert!(tok.is_cancelled(), "abort 必须取消在飞回合的 token");
     }
 }
