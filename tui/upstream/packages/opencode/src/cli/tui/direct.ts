@@ -1,4 +1,4 @@
-// T32 直连传输：spawn Python 直连后端，stdout NDJSON 同时承载事件与 REST 应答。
+// T32 直连传输：spawn Rust 直连后端，stdout NDJSON 同时承载事件与 REST 应答。
 //
 // 取代 opencode attach 的 HTTP+SSE 两条网络通道：
 //   - 事件（Step1）→ `events` 注入，帧形状与 bridge 的 _to_legacy 一致

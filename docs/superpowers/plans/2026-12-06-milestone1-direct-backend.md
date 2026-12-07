@@ -6,7 +6,7 @@
 
 **Architecture:** 双进程。前端是 vendored opencode TUI（TS/Solid，bun 跑）；后端是 Rust 二进制（`trace32-agent --direct`），通过 stdin/stdout NDJSON 与 TUI 通信。M1 后端：帧循环 + REST 分发（内存形状，不驱动 LLM）+ 配置 + 安全分级纯逻辑。
 
-**Tech Stack:** Rust edition 2024 / `rust-version = "1.100"`；依赖 `serde`/`serde_json`（+ unix 下 `libc`）。前端 bun（上游钉 1.4.4，本机 1.3.13）。
+**Tech Stack:** Rust edition 2024 / `rust-version = "1.100"`；依赖 `serde`/`serde_json`（+ unix 下 `libc`）。前端 bun（钉 1.4.4，本机 1.3.13）。
 
 **Spec:** `docs/specs/2026-12-06-milestone1-direct-backend.md`（本计划的权威来源，执行者必须同时读 spec）。
 
@@ -20,7 +20,7 @@
 - 暂停执行工具名是 **`break_`**，不是 `break`（IF-6，FR-3.5）。
 - 未实现的 REST 路由**返回 404**，绝不返回 200 空对象（FR-7.3）。
 - bootstrap 关键路由（`/config/providers` `/provider` `/agent` `/config`）必须 200 + 正确 JSON 类型（数组是数组、对象是对象）。
-- **只改本仓**；参考 checkout `/Users/daniel/Desktop/workspace/vector-ai/trace32-agent` 只读，永不修改。
+- **只改本仓**。
 - 提交门槛：`cargo test` 全绿 + `cargo clippy --all-targets -- -D warnings` + `cargo fmt --check`。
 - 署名：`authors` 只写真实人类作者，禁止 Claude/AI 署名或 `Co-Authored-By`（按用户明确要求与仓库约定）。
 
@@ -561,7 +561,7 @@ use std::process::{Command, Stdio};
 ### Task 11: Vendored TUI + 适配 + 调试文案
 
 **Files:**
-- Create: `tui/upstream/`（从参考 `tui/upstream/` 复制，按裁剪集）
+- Create: `tui/upstream/`（vendored opencode TUI，按裁剪集）
 - Modify: `tui/upstream/packages/opencode/src/cli/tui/direct.ts`（仅 spawn 行）、`tui/upstream/packages/tui/src/routes/home.tsx`（仅 placeholder normal）
 
 **Interfaces:**

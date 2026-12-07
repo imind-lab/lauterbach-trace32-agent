@@ -23,12 +23,11 @@
 //!   extend the already-reported prefix, and call ids not seen before. A
 //!   replayed snapshot yields nothing.
 //!
-//! `run_turn` (Task 10) mirrors the reference `prompt_runner.py` order:
-//! assistant message → placeholder → lazy runtime → runner stream →
-//! diff consumption → one shared finish contract (close → completed →
-//! updated → touch → idle) on normal, error, cancelled and startup-failure
-//! paths alike (the reference `test_regressions` gold standard: a missing
-//! close leaves the TUI message stuck in the unfinished render state).
+//! `run_turn` (Task 10) drives the turn order: assistant message →
+//! placeholder → lazy runtime → runner stream → diff consumption → one
+//! shared finish contract (close → completed → updated → touch → idle) on
+//! normal, error, cancelled and startup-failure paths alike (a missing close
+//! leaves the TUI message stuck in the unfinished render state).
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -452,7 +451,7 @@ fn consume_material(stream: &mut PartStream, pairing: &mut ToolPairing, m: Diff)
                     prev
                 }
                 None => {
-                    // 配不到 → 就地建一个已完成 tool part（对齐参考逻辑）。
+                    // 配不到 → 就地建一个已完成 tool part。
                     let mut tp = stream.new_part("tool");
                     tp["callID"] = json!(shape::new_id("call"));
                     tp["tool"] = json!(format!(" {name}"));

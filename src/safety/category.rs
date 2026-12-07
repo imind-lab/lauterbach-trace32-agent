@@ -1,7 +1,7 @@
 //! Tool classification (FR-3, IF-6).
 //!
-//! Classification is driven by a hardcoded name table (matching the reference
-//! `mcp/category.py`), with a fail-closed schema heuristic as a fallback. The
+//! Classification is driven by a hardcoded name table, with a fail-closed
+//! schema heuristic as a fallback. The
 //! paused-execution tool is `break_`, never `break`.
 
 use serde_json::Value;

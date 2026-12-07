@@ -5,7 +5,7 @@
 //!
 //! Scenarios (plan Task 11 Step 3):
 //! 1. prompt → tool card (running → completed + output block) → final text
-//!    → finish contract, in the reference `prompt_runner.py` frame order;
+//!    → finish contract, in the pinned frame order;
 //! 2. approval flow: a protected-address write parks on `permission.asked`,
 //!    `once` approves it, `always` memorizes and a later prompt skips the
 //!    dialog;
@@ -383,7 +383,7 @@ async fn finish_contract(b: &mut Backend, sid: &str, label: &str) {
 
 // ------------------------------------------------------------- 场景 1
 
-/// 轮1 tool_call(get_state) → 轮2 text。帧序按参考 prompt_runner.py：
+/// 轮1 tool_call(get_state) → 轮2 text。帧序：
 /// working → assistant → ⏳ 占位 → 🤔 → tool running → completed + 输出块
 /// → 终文本 → 收口契约。
 #[tokio::test]
@@ -408,8 +408,8 @@ async fn prompt_drives_tool_card_to_completion() {
     open_session(&mut b, "ses_a").await;
     prompt(&mut b, "ses_a", "读一下状态").await; // 触发第一回合
 
-    // 前导段（assistant → working → ⏳ 占位）一次收集后做位置断言：参考
-    // prompt_runner.py:113-116 先建 assistant 消息再置 working，顺序不能反。
+    // 前导段（assistant → working → ⏳ 占位）一次收集后做位置断言：
+    // 先建 assistant 消息再置 working，顺序不能反。
     // collect_until 保留全部前导帧，跨帧顺序在此钉死（wait_for 单帧配对
     // 无法表达「先于」关系）。
     let is_assistant = |f: &Value| {
@@ -434,10 +434,7 @@ async fn prompt_drives_tool_card_to_completion() {
         .iter()
         .position(is_working)
         .expect("前导段必须含 working");
-    assert!(
-        a < w,
-        "assistant 消息必须先于 working（参考 prompt_runner.py）"
-    );
+    assert!(a < w, "assistant 消息必须先于 working");
 
     // 阶段序严格推进（每个 wait_for 都在上一阶段之后返回）。
     b.wait_for(

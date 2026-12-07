@@ -334,8 +334,8 @@ mod tests {
 
     // ---- Task 10: 模型未配置引导 / busy 防重入 / abort ----
 
-    /// 未配置模型：不落任何消息，弹 /connect 引导后立即 idle（对齐参考
-    /// `_reject_no_model` —— 未配置只是还没配置，不是错误）。
+    /// 未配置模型：不落任何消息，弹 /connect 引导后立即 idle
+    /// —— 未配置只是还没配置，不是错误。
     #[tokio::test]
     async fn prompt_without_model_emits_connect_guide_idle() {
         let (c, mut rx) = core_with_rx(cfg(None, "openai"));

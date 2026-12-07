@@ -39,7 +39,7 @@ opencode v1 事件帧实时流回 TUI（会话状态行、消息、工具卡片�
    `message.part.updated`；PartStream 语义（相邻 text/reasoning 合并、tool 成对、
    占位 part 生命周期、`[TOOL FAILED]` 错误态、`clean_output`）。
 7. **系统提示词**：halt-first（读前先 `break_`）、复合工具优先、`D:`/`P:` 地址前缀
-   等约束写入 system prompt（参考 `agent/prompt.py` 的行为，自写文案）。
+   等约束写入 system prompt（自写文案）。
 8. **模型未配置引导**：不建 agent、不弹错误—— `tui.command.execute {command:"provider.connect"}` + idle。
 9. **收口契约**：任何结局（正常/错误/启动失败/取消）都必须补 `time.completed` +
    `message.updated` + `session.status idle` + `session.idle`，TUI 永不悬挂。
@@ -103,7 +103,7 @@ opencode v1 事件帧实时流回 TUI（会话状态行、消息、工具卡片�
   origin, evidence }`。
 - `adk_session::InMemorySessionService` 可用作 Runner 的会话历史存储（v1 状态仍以 Core 为主）。
 
-## 参考实现契约（v1 事实来源：direct/prompt_runner.py + core.py + parts.py）
+## 帧协议与行为契约
 
 - `session.status {sessionID, status:{type:"working"|"idle"}}`——TUI 状态行 **只消费这个**。
 - `session.idle {sessionID}`；`message.updated {info}`；`message.part.updated {part}`。
@@ -131,7 +131,7 @@ opencode v1 事件帧实时流回 TUI（会话状态行、消息、工具卡片�
 
 | 项 | 选择 | 理由 |
 |---|---|---|
-| 异步化 | **1A 全 tokio 重写帧循环** | 与参考 asyncio 同构；abort 自然；无跨线程锁竞争污染 |
+| 异步化 | **1A 全 tokio 重写帧循环** | abort 自然；无跨线程锁竞争污染 |
 | 范围 | in = 上述 10 项 + 第 11 项；out = M4 列表 | 最小可用闭环优先 |
 | 测试 | 全部 stub；真实端点仅 #[ignore]/手动 | 确定性 TDD；本机 MLX :8000 已就绪供手动联调 |
 | 跨 server 同名工具 | **启动时拒绝重叠配置**（builder 审查问题 1） | adk 3.0 重名工具让 LlmAgent 每回合硬失败；宁可启动报错也不静默坏 |
@@ -226,7 +226,7 @@ pub struct Core {
 - 输入：adk Event stream（累积 content）。**差分器**：按事件记录上次已见文本长度/part
   数，只把新增/变更翻译成 v1 更新（文本增量、thinking 增量、新 FunctionCall → 工具
   running part、新 FunctionResponse → 配对 part 完成态）。
-- `clean_output` 语义对齐参考（裁剪/压缩规则照抄行为，测试钉死）。
+- `clean_output` 语义（裁剪/压缩规则测试钉死）。
 - MCP 错误 → `[TOOL FAILED]` 前缀 → error 态（依据 FunctionResponse.response JSON：
   `isError` 为真或 `content` 内容含错误串——精确判定规则写测试钉死）。
 - token 统计：`usage_metadata` → 消息 `tokens` 字段（input/output/reasoning/cache）；
@@ -245,9 +245,8 @@ pub struct Core {
      `RequireApproval`（RAM 放行 Allow）
 - `HitlHandler` 实现 `ToolConfirmationHandler`：`decide()` → `permission.asked` 事件 →
   await 回执 → always 入集合 → `ToolConfirmationDecision`。
-- 同一回合内同工具+同参数复用：参考实现是工具名级 always 集合（决策「always」落工具名），
-  按参考行为实现；同一回合内不额外去重弹窗（与参考一致，CLAUDE.md「复用上一次决策」
-  的语义以参考实现为准）。
+- 同一回合内同工具+同参数复用：always 决策落工具名级集合；
+  同一回合内不额外去重弹窗（CLAUDE.md「复用上一次决策」）。
 
 ### 配置（config.rs 扩展）
 
@@ -265,7 +264,7 @@ pub struct Core {
 
 ### 系统提示词（agent/prompt.rs）
 
-自写中文提示词，包含（行为对齐参考）：
+自写中文提示词，包含：
 - 目标状态语义：读写内存/寄存器前若未 halt 先 `break_`；`get_state` 返回码含义
 - 复合工具优先（snapshot / get_context / backtrace / dump_memory_formatted），子查询失败置空
 - 地址语法：`D:` / `P:` 前缀，裸 `0x...` 会被拒绝
@@ -310,6 +309,6 @@ pub struct Core {
   探针测试钉死
 - 本机 MLX 端点工具调用兼容性（Qwen3.5 系列支持 tool call；若 omlx 有怪癖，
   兜底 `TRACE32_OPENAI_BASE_URL=http://localhost:11434/v1` + qwen3.5:2b）
-- messages/parts 的 v1 形状字段随翻译器实现对齐参考（`_v1_message_info` /
+- messages/parts 的 v1 形状字段随翻译器实现钉死（`_v1_message_info` /
   `_v1_part` 的具体字段集）
-- 工具输出过大裁剪规则（clean_output 的字符上限）以参考为准
+- 工具输出过大裁剪规则（clean_output 的字符上限）测试钉死

@@ -4,7 +4,7 @@
 
 **前后端分离**（两个进程靠一条 NDJSON 管道通信）：
 
-- **前端（TUI）**：vendored 的 [opencode](https://github.com/sst/opencode) v1.19.5 TUI（TypeScript/TSX + Solid，bun 运行）——界面、键位、主题原样继承参考项目。
+- **前端（TUI）**：vendored 的 [opencode](https://github.com/sst/opencode) v1.19.5 TUI（TypeScript/TSX + Solid，bun 运行）——界面、键位、主题沿用 vendored 源码。
 - **后端（agent）**：Rust（adk-rust 编排 + lauterbach-trace32-mcp），以直连 NDJSON 线协议把事件与 REST 应答喂给 TUI。
 
 两种交付形态共用同一套 agent 核心与安全策略：
@@ -44,7 +44,7 @@ TRACE32_E2E_REALHW=1 cargo test --test e2e_realhw -- --ignored --nocapture
 | `control` | 只读 + 断点/单步/go/reset | 写寄存器/内存/变量；执行类经 HITL 审批 |
 | `full` | 全部 | `write_register`/PRACTICE 审批；`write_memory_typed`/`write_variable` 仅目标地址落入受保护区才审批；`go`/`run_until` 确认 |
 
-受保护区（Flash/RO/reserved，STM32-like 默认表）写拦截、工具分类 fail-closed、审批 once/always/reject 语义与参考实现一致。
+受保护区（Flash/RO/reserved，STM32-like 默认表）写拦截、工具分类 fail-closed、审批 once/always/reject。
 
 ## 配置
 
@@ -72,10 +72,9 @@ src/
 tui/upstream/          # vendored opencode TUI（尽量不改）
 ```
 
-## 参考
+## 相关链接
 
 - lauterbach-trace32-mcp：https://github.com/imind-lab/lauterbach-trace32-mcp
-- 参考实现（Python 版，前端 TUI 来源）：https://github.com/vector-ai/trace32-agent
 - adk-rust：https://github.com/zavora-ai/adk-rust
 
 ## License

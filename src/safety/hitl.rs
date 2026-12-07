@@ -2,9 +2,8 @@
 //! TUI via `permission.asked` / `permission.replied` events, with the reply
 //! landing on a oneshot the TUI fills through REST.
 //!
-//! Translated from the reference `direct/core.py` `_await_permission` /
-//! `reply_permission` (behavior gold standard), with adk API facts probed
-//! from `adk-core-3.0.0/src/context.rs`:
+//! `decide` awaits the TUI's reply on a oneshot with a timeout, with adk
+//! API facts probed from `adk-core-3.0.0/src/context.rs`:
 //!
 //! - `ToolConfirmationHandler: Debug + Send + Sync`, `async fn decide(&self,
 //!   request: &ToolConfirmationRequest) -> Result<ToolConfirmationDecision>`
@@ -38,8 +37,8 @@ pub enum Reply {
     Reject,
 }
 
-/// Synonym table shared with the REST layer (reference `reply_permission`
-/// plus the M1 mapping): once/allow/approve/approved → Once;
+/// Synonym table shared with the REST layer — reply synonyms:
+/// once/allow/approve/approved → Once;
 /// always/allow_always/allowed → Always; everything else (reject/deny/
 /// rejected/unknown) → Reject.
 pub fn parse_reply(raw: &str) -> Reply {
@@ -144,8 +143,7 @@ impl crate::adk::ToolConfirmationHandler for HitlHandler {
                 ));
             }
         };
-        // Take the card down (idempotent cleanup), aligned with the
-        // reference `finally`.
+        // Take the card down (idempotent cleanup).
         self.core.publish(
             "permission.replied",
             json!({ "sessionID": sid, "requestID": rid }),

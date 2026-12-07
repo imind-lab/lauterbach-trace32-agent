@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **前后端分离**（两个进程，靠一条 NDJSON 管道通信）：
 
-- **前端（TUI）**：**直接移植**参考项目的 opencode TUI（`vector-ai/trace32-agent/tui/upstream/`）——vendored 的 TypeScript/TSX + Solid JS 源码，由 **bun 1.4.4** 运行，不改写为 Rust。界面元素、侧栏、对话框、主题、键位表**原样继承**，见「前端：移植参考项目 TUI」。
+- **前端（TUI）**：vendored 的 opencode TUI（`tui/upstream/`，opencode v1.19.5）——TypeScript/TSX + Solid JS 源码，由 **bun 1.4.4** 运行。界面元素、侧栏、对话框、主题、键位表沿用 vendored 源码，见「前端：vendored TUI」。
 - **后端（agent）**：**Rust** 实现（adk-rust 编排 + lauterbach-trace32-mcp），以**直连 NDJSON 协议**把事件与 REST 应答喂给 TUI 进程，见「直连协议契约」。
 
 交付形态两种，共用同一套 agent 核心与安全策略：
@@ -22,65 +22,52 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 | 组成 | 选型 | 约束 |
 |---|---|---|
-| 前端 TUI | 参考项目 opencode TUI **vendored 源码**（`tui/upstream/`，opencode v1.19.5） | TS/TSX + Solid；`@opentui/core` / `@opentui/keymap` / `@opentui/solid` **0.4.5**（上游 catalog 钉死）；bun **1.4.4** |
+| 前端 TUI | opencode TUI **vendored 源码**（`tui/upstream/`，opencode v1.19.5） | TS/TSX + Solid；`@opentui/core` / `@opentui/keymap` / `@opentui/solid` **0.4.5**（catalog 钉死）；bun **1.4.4** |
 | 后端语言 | Rust **edition 2024** | 工作区 `rust-version = "1.100"`（见下） |
 | Agent 框架 | [adk-rust](https://github.com/zavora-ai/adk-rust) 3.0（crates.io `adk-rust`） | 要求 1.95；用 `minimal` + 按需 feature |
 | MCP 工具 | [lauterbach-trace32-mcp](https://github.com/imind-lab/lauterbach-trace32-mcp)（Rust，51 个工具 + 2 个 MCP Resources） | 要求 1.100；`publish = false`，未上 crates.io |
-| 业务逻辑参考 | [vector-ai/trace32-agent](https://github.com/vector-ai/trace32-agent) 本地检出 `/Users/daniel/Desktop/workspace/vector-ai/trace32-agent` | 参考其**行为与前端源码**；不搬运 Python 业务代码 |
 
 后端 MSRV 取 **1.100**：adk-rust(1.95) < lauterbach-trace32-mcp(1.100)。（前端是 TS，不参与 Cargo MSRV；它自己的工具链约束是 bun 1.4.4。）
 
-> 说明：前端「使用 opentui」通过 **npm 包 `@opentui/core` 0.4.5**（由 vendored opencode TUI 引入）满足，与参考项目一致。**不再**把 Rust `opentui` crate 当作 UI 层——那样既无法 1:1 复刻参考界面（Rust crate 无 dialog/toast/主题库），也不符合「直接移植」的决策。
+> 说明：前端「使用 opentui」通过 **npm 包 `@opentui/core` 0.4.5**（由 vendored opencode TUI 引入）满足。**不再**把 Rust `opentui` crate 当作 UI 层——Rust crate 无 dialog/toast/主题库，无法复刻 opencode 的界面与交互。
 
-## 前端：移植参考项目 TUI
+## 前端：vendored TUI
 
-**目标**：界面元素、侧栏分区、对话框族、主题、键位表与参考项目**逐字一致**。做法是把参考项目的 TUI 源码整体 vendored 进本仓并**尽量不改**，只保留一个适配点（见下）。
+**目标**：界面元素、侧栏分区、对话框族、主题、键位表沿用 vendored 源码，**尽量不改**，只保留一个适配点（见下）。
 
-参考源码路径（本仓外只读材料，改动前先对照）：
-
-```
-/Users/daniel/Desktop/workspace/vector-ai/trace32-agent/tui/upstream/packages/tui/src/
-```
-
-移植清单（照搬 `vector-ai/trace32-agent` 的 `tui/` 目录结构与裁剪策略）：
-
-- 保留构建必需的工作区包：`packages/tui`（界面本体）、`packages/opencode`（`cli/tui/direct.ts` 直连运输层在此）、`packages/core`、`packages/plugin`、`packages/sdk`、`packages/ui`；裁掉 `packages/app` / `console` / `web` / `docs` / `desktop` / `storybook` 等非构建目标。
+- 工作区包：`packages/tui`（界面本体）、`packages/opencode`（`cli/tui/direct.ts` 直连运输层在此）、`packages/core`、`packages/plugin`、`packages/sdk`、`packages/ui`（非构建目标包已裁掉）。
 - 根 `package.json` 的 `workspaces.catalog` 钉死 `@opentui/core|keymap|solid = 0.4.5`、`packageManager: bun@1.4.4`。
 - `tui/upstream/bunfig.toml` 里配好了 Solid JSX 插件，bun 直接把 TSX 跑起来（**不需要**先编译成 JS/`.exe`）。
 
-**唯一需要适配的点**：`packages/opencode/src/cli/tui/direct.ts` 的 `createDirectTransport()` 里，后端进程是 `spawn(T32_PYTHON ?? "python", ["-m", T32_DIRECT_MODULE ?? "sudo.vector.trace32.direct"], ...)`。本项目后端是 **Rust 二进制**而非 Python 模块，需要把这一行改成 spawn 我们的 Rust 后端可执行文件（例如 `spawn(T32_BACKEND_BIN ?? "trace32-agent", ["--direct"], { cwd, stdio: ["pipe","pipe","pipe"] })`，保留 stderr→`TRACE32_LOG_DIR/direct.log`、`windowsHide`）。**除这行 spawn 外，`direct.ts` 的其余逻辑（hello 超时、rest 关联表、内存 fetch、事件缓冲）逐字不动**——NDJSON 线协议由后端保持字节兼容。
+**适配点**：`packages/opencode/src/cli/tui/direct.ts` 的 `createDirectTransport()` 里 spawn **Rust 后端可执行文件**（`spawn(T32_BACKEND_BIN ?? "trace32-agent", ["--direct"], { cwd, stdio: ["pipe","pipe","pipe"] })`，stderr→`TRACE32_LOG_DIR/direct.log`、`windowsHide`）。除这行 spawn 外，`direct.ts` 的其余逻辑（hello 超时、rest 关联表、内存 fetch、事件缓冲）不动——NDJSON 线协议由后端保持字节兼容。
 
-> vendored 源码里**其余 UI 一律不改**。若确需改面板（如参考 README 提到的去掉 LSP 侧栏块），改动落 `packages/tui/src` 对应组件，并在此文件记录原因。
->
-> 已记录的本仓内偏离（相对 vendored 基线，即参考项目 vector-ai/trace32-agent 的副本）：
-> - `packages/tui/src/routes/home.tsx`：首页 3 个示例提示词本地化为 TRACE32 调试场景（"Where did the firmware crash?" 等），便于演示冒烟。
-> - `packages/opencode/src/cli/tui/direct.ts`：唯一适配点（spawn Rust 后端）之外，其余逻辑与参考一致；本仓副本另有少量注释本地化。品牌（`brand.ts` 的 SudoDebugger 0.1.0）为参考项目自带，逐字继承，未改。
+> vendored 源码里**其余 UI 一律不改**。若确需改面板，改动落 `packages/tui/src` 对应组件，并在此文件记录原因。
 
 **运行方式**：
 
 - 开发/常规：`cd tui/upstream && bun install`，再由启动器执行 `bun src/index.ts attach http://t32.direct`（工作目录 `tui/upstream/packages/opencode`）。`http://t32.direct` 是 TUI 进程内的**虚拟地址**，所有请求被 `direct.ts` 的内存 fetch 拦截，不真发网络。
 - 可选单文件二进制（目标机无 bun 时）：`bash tui/build.sh` → `dist/tui/sudo-tui-<platform>-<arch>`；启动器按 `T32_TUI_BIN` 或 `~/.local/bin` 发现。
-- 品牌：vendored 的 `brand.ts`（`BRAND_NAME`/`BRAND_VERSION`/`BRAND_LABEL`）为编译期常量，逐字继承；若要自有品牌须自行构建，别在各组件里散改文案。
+- 品牌：vendored 的 `brand.ts`（`BRAND_NAME`/`BRAND_VERSION`/`BRAND_LABEL`）为编译期常量；若要自有品牌须自行构建，别在各组件里散改文案。
 
-默认键位、33 个主题 JSON、侧栏 42 列宽度、对话框栈、`prompt.max_width`（默认 75，`auto` = max(75, 70% 终端宽)）、会话标题取首行 30 字等细节**随源码一起移植，不再手抄**。需要核对默认值时的唯一事实来源是 vendored 的 `packages/tui/src/config/keybind.ts`（leader 默认 `ctrl+x`，超时 2000 ms）与 `config/index.tsx`（`LeaderTimeoutDefault = 2000`）——**不要**在别处另建一份键位表。
+默认键位、33 个主题 JSON、侧栏 42 列宽度、对话框栈、`prompt.max_width`（默认 75，`auto` = max(75, 70% 终端宽)）、会话标题取首行 30 字等细节**随源码一起，不再手抄**。需要核对默认值时的唯一事实来源是 vendored 的 `packages/tui/src/config/keybind.ts`（leader 默认 `ctrl+x`，超时 2000 ms）与 `config/index.tsx`（`LeaderTimeoutDefault = 2000`）——**不要**在别处另建一份键位表。
 
 ## 直连协议契约（后端必须逐字节兼容）
 
-TUI 侧 `direct.ts` 只认一条 NDJSON 管道；Rust 后端必须实现 `direct/` 参考实现（`src/sudo/vector/trace32/direct/`）的**线协议**。这是前后端唯一的耦合面，改动必须两端同步 + 加契约测试。
+TUI 侧 `direct.ts` 只认一条 NDJSON 管道；Rust 后端必须实现 `direct/` 的**线协议**。这是前后端唯一的耦合面，改动必须两端同步 + 加契约测试。
 
 **帧格式**（每行一条 JSON）：
 
 | 方向 | 帧 | 说明 |
 |---|---|---|
 | 后端 → TUI | `{"kind":"hello","version":"2"}` | **首帧**。TUI 等它判就绪，15 s 超时（`HELLO_TIMEOUT_MS=15000`）；超时即杀掉子进程。`version` 目前不校验，仅握手确认 |
-| 后端 → TUI | `{"kind":"event","frame":{payload:{id,type,properties}}}` | opencode v1 事件形状（对齐 `direct/modeling.py` 的 `_legacy_frame`）。**必须**在 hello 后立即发 `server.connected`（缺了界面停在初始渲染），再对每个恢复的会话回放 `session.updated` |
+| 后端 → TUI | `{"kind":"event","frame":{payload:{id,type,properties}}}` | opencode v1 事件形状。**必须**在 hello 后立即发 `server.connected`（缺了界面停在初始渲染），再对每个恢复的会话回放 `session.updated` |
 | TUI → 后端 | `{"kind":"rest","id","method","path","query","body"}` | SDK 的每个 HTTP 调用翻译成 rest 命令 |
 | 后端 → TUI | `{"kind":"rest_reply","id","status","body"}` | 对应应答；`id` 原样带回 |
 | TUI → 后端 | `{"kind":"quit"}` | 优雅退出 |
 
-**硬性约束**（照抄参考实现，缺一即出错）：
+**硬性约束**（缺一即出错）：
 
-- **stdout 只能写协议帧**。LLM SDK / 任何库的 `print` 落到 stdout 都会打乱帧流。启动第一件事把 **fd1 重定向到 NUL**，只保留一个私有 fd 写帧（参考 `_redirect_stdout`：`dup(1)` → `dup2(devnull,1)`，所有协议写走私有 fd + 一把锁）。Rust 对应 `libc::dup` / `dup2`。
+- **stdout 只能写协议帧**。LLM SDK / 任何库的 `print` 落到 stdout 都会打乱帧流。启动第一件事把 **fd1 重定向到 NUL**，只保留一个私有 fd 写帧（`dup(1)` → `dup2(devnull,1)`，所有协议写走私有 fd + 一把锁）。Rust 对应 `libc::dup` / `dup2`。
 - **stderr 是审计通道**：每条 `rest` 帧处理后写一行 `[direct] rest {METHOD} {path} -> {status}` 到 stderr（TUI 侧接到 `TRACE32_LOG_DIR/direct.log`，不影响渲染），排查 TUI 实际请求过哪些端点全靠它；不写协议帧。
 - **stdin 逐行 UTF-8 解码**：Windows 中文系统文本层按 GBK 解码会把「寄存器」解成乱码，坏字节变孤立 surrogate 再编码会崩。用原始读 + 强制 UTF-8（坏字节以 U+FFFD 顶替，不抛异常、不断帧流）。
 - **坏帧忽略、单帧异常隔离**：一条命令帧抛错不能杀死后端；带 `id` 的 rest 帧仍回 `status:500`（TUI 侧在等应答，不回就挂到超时）。
@@ -141,36 +128,14 @@ tui/upstream/          # vendored opencode TUI（TS/TSX + Solid，bun 1.4.4）�
   packages/opencode/src/cli/tui/direct.ts  # 直连运输层（仅适配 spawn 那一行）
 ```
 
-## 参考实现：借什么、不借什么
-
-参考项目是 Python（deepagents + langchain + vendored opencode TUI + NDJSON 直连后端）。**前端源码整体借，Python 业务代码不借**：
-
-**借的**
-
-- **前端 TUI 源码**：`tui/upstream/` 整体 vendored（opencode v1.19.5 + `@opentui/*` 0.4.5），界面/键位/主题原样继承。
-- **直连线协议**：`hello` / `event` / `rest_reply` / `quit` 帧 + REST 分派 + stdout 私有 fd 纪律 + REST 形状红线（见上节）。
-- 安全分级 `readonly` / `control` / `full` 三档及其审批语义（`safety/profile.py`、`tiering.py`）。
-- 受保护内存区 + 地址白名单（`safety/regions.py`：STM32-like 默认表，`TRACE32_REGIONS` 覆盖；Flash/RO/reserved 写拦截，普通 RAM 放行）。
-- 工具分类表（`mcp/category.py`：按工具名分 read/exec/breakpoint/write/practice/docs/connect/periph，未知工具 fail-closed）。
-- HITL 审批交互（once / always / reject）、`/cmd` 直通、待办清单门控写操作（PlanGate）。
-- 系统提示词约束：先 `break_` 再读写、复合工具优先、`D:`/`P:` 地址前缀（`agent/prompt.py`）。
-- 会话/审计/报告的可选开关与文件语义（`TRACE32_AUDIT` JSONL、`TRACE32_REPORTS_DIR`、`--db`）。
-- 只读子 agent（`crash-analyzer` / `memory-analyst`，见 `agent/subagents.py`）。
-- 配置契约（`~/.trace32-agent/config.json`、`T32_*` / `TRACE32_*` 环境变量名），保证用户可从 Python 版平滑迁移。
-
-**不借的**
-
-- Python / deepagents / pydantic / langchain 抽象与逐行翻译——**后端用 Rust 重写**。
-- `direct/` 的 Python 实现——只借**线协议**，用 Rust 重新实现帧循环与 REST 路由。
-
 ## MCP 集成契约（这些点必须按实际行为来）
 
-- **连接方式 config-driven，两种都支持**：`stdio`（agent spawn broker 子进程并负责生命周期）或 `streamable_http`（连已在运行的 URL）。配置形状沿用参考项目的 `mcpServers.json`，`transport` 字段驱动：`stdio` + `command` 数组，或 `streamable_http` + `url`。对应 adk-tool 的 `McpToolset` + `TokioChildProcess`（feature `mcp`）或 `McpHttpClientBuilder`（feature `mcp-http`）。
+- **连接方式 config-driven，两种都支持**：`stdio`（agent spawn broker 子进程并负责生命周期）或 `streamable_http`（连已在运行的 URL）。配置形状沿用 `mcpServers.json`，`transport` 字段驱动：`stdio` + `command` 数组，或 `streamable_http` + `url`。对应 adk-tool 的 `McpToolset` + `TokioChildProcess`（feature `mcp`）或 `McpHttpClientBuilder`（feature `mcp-http`）。
 - **broker 当二进制用，不要当库链接**。它是 MCP stdio server（`publish = false`，未上 crates.io）：从 `git@github.com:imind-lab/lauterbach-trace32-mcp.git` 构建/安装后，以 `command` 数组拉起。绕过 MCP 协议直接链接其内部模块会破坏工具契约与错误形状。
 - **每个 toolset 必须 `with_name(...)`**：adk 用 toolset 名生成工具来源 `mcp:<name>`，而工具审批/策略可以按来源绑定；两个 server 共用默认名会共享同一身份。
 - **工具名精确匹配，注意 `break_`**：执行暂停工具叫 `break_`（Rust 关键字规避），不是 `break`。策略规则、过滤表、测试都写精确名。
-- **MCP 工具没有 annotations**：broker 的 schema 未声明 `readOnlyHint` / `destructiveHint`，adk-tool 会把它们全部映射为 `NonIdempotent`。**不能**用 `Tool::effect()` / `is_read_only()` 判只读，分级必须按工具名分类表（对齐 `mcp/category.py`）；表里没有的新工具默认拒绝（fail-closed）。
-- **地址语法**：地址参数需要访问类前缀（`D:0x20000000` 数据空间、`P:0x8000` 程序空间）；裸 `0x...` 在要求地址的工具里会被拒绝。保护区判定必须先剥前缀再解析（参考 `parse_address`，含 `0x` 下划线分隔与十进制 int 入参的坑）。
+- **MCP 工具没有 annotations**：broker 的 schema 未声明 `readOnlyHint` / `destructiveHint`，adk-tool 会把它们全部映射为 `NonIdempotent`。**不能**用 `Tool::effect()` / `is_read_only()` 判只读，分级必须按工具名分类表；表里没有的新工具默认拒绝（fail-closed）。
+- **地址语法**：地址参数需要访问类前缀（`D:0x20000000` 数据空间、`P:0x8000` 程序空间）；裸 `0x...` 在要求地址的工具里会被拒绝。保护区判定必须先剥前缀再解析（含 `0x` 下划线分隔与十进制 int 入参的坑）。
 - **目标状态语义**：`get_state` 返回 0=stopped / 1=running / 2=halted / 3=background_running；读写内存/寄存器前目标必须是 halted，否则先 `break_`。`run_until` 超时是 `reached=false` 的成功结果，不是错误。
 - **错误形状固定**：`isError` + 单条文本块 `{"error": "<category>", "message": "...", "suggestion": "..."}`。不要重新包装或吞掉 `suggestion`。
 - **复合工具优先且优雅降级**：`snapshot` / `get_context` / `backtrace` / `disassemble` / `dump_memory_formatted` 等子查询失败只置 null/空集合。提示词应引导模型先用复合工具，减少往返。
@@ -178,7 +143,7 @@ tui/upstream/          # vendored opencode TUI（TS/TSX + Solid，bun 1.4.4）�
 
 ## 安全分级与审批
 
-三档派生工具集 + 审批，语义与参考实现一致（README「安全分级」）：
+三档派生工具集 + 审批（README「安全分级」）：
 
 | 档位 | 允许 | 拦截/审批 |
 |---|---|---|
@@ -189,9 +154,9 @@ tui/upstream/          # vendored opencode TUI（TS/TSX + Solid，bun 1.4.4）�
 实现要点：
 
 - 用 adk 的统一治理路径：`ToolPolicy`（默认拒绝）做分级，`RunConfig::tool_confirmation_handler` 或 `ToolConfirmationRequest` + `RunConfig::tool_approval` 做人在回环。adk 保证策略覆盖 transfer 目标与 `AgentTool` 内部调用，所以子 agent 不用另写一套门禁。
-- **保护区地址区间判定超出自带 `DeclarativePolicy` 的表达力**（`ArgPredicate` 只有等值/集合/前缀/数值上限/域名），需要实现自定义 `ToolPolicy::evaluate`（或 `BeforeToolCallback`），内部复用与 `safety/regions.py` 同语义的 `parse_address` / `is_protected`。阈值与错误信息写测试钉死。
+- **保护区地址区间判定超出自带 `DeclarativePolicy` 的表达力**（`ArgPredicate` 只有等值/集合/前缀/数值上限/域名），需要实现自定义 `ToolPolicy::evaluate`（或 `BeforeToolCallback`），内部复用 `parse_address` / `is_protected`。阈值与错误信息写测试钉死。
 - **审批是暂停-恢复，不是阻塞弹窗**：审批请求以 opencode v1 事件帧（permission 事件）形式喂给 TUI；TUI 侧的审批对话框（once / always / reject）随 TUI 源码继承，用户回执经 REST 命令回到后端。`always` 落成 standing rule / `ApprovalStore`，`reject` 必须带原因让模型改路。审批超时默认拒绝（`deny_on_confirmation_timeout = true`）。
-- 同一轮内「同工具 + 同参数」复用上一次决策，不重复弹窗；不同参数仍需确认（与参考实现一致）。
+- 同一轮内「同工具 + 同参数」复用上一次决策，不重复弹窗；不同参数仍需确认。
 - 审计是 opt-in：`TRACE32_AUDIT` 为真值时写当前目录 `trace32_audit.jsonl`，为路径时写该路径；拒绝含 `..` 的相对路径。每条记录含工具名、裁剪后的参数、决策、结果或错误。
 
 ## 配置与环境变量
@@ -260,9 +225,9 @@ TRACE32_E2E_REALHW=1 cargo test --test e2e_realhw -- --ignored --nocapture
 本项目**必须**采用规格驱动开发（Spec-Driven Development）与测试驱动开发（TDD）。这不是建议，是提交门槛的一部分；任何实现工作（新功能、修 bug、重构）都走同一条流水线：
 
 1. **规格先行（Spec）**：动手写代码前，先把行为规范写清楚——
-   - 后端工具行为以 broker 的 `docs/tool-spec.md` 为准，线协议以 `docs/protocol-spec.md` 为准；直连帧协议以本文件「直连协议契约」与参考 `direct/` 为唯一事实来源。
+   - 后端工具行为以 broker 的 `docs/tool-spec.md` 为准，线协议以 `docs/protocol-spec.md` 为准；直连帧协议以本文件「直连协议契约」为唯一事实来源。
    - 每个新功能先落设计：输入/输出形状、错误语义、与规格的行文对照、验收标准；写进实现处注释或本文件后再编码。
-   - 规格有歧义时，先对照真实 TRACE32 行为与参考实现确认，**不凭猜测实现**。
+   - 规格有歧义时，先对照真实 TRACE32 行为确认，**不凭猜测实现**。
 2. **测试先行（Red）**：先写失败测试，并用 `cargo test` 确认它真的失败（红）。纯逻辑（地址/保护区解析、工具分类、profile 派生、审批去重、审计裁剪、帧编解码、v1 事件翻译）**必须有**单元测试。
 3. **最小实现（Green）**：写最小实现让测试通过（绿），不引入未要求的特性。
 4. **重构（Refactor）**：在测试保护下消除重复、整理结构、补注释。
@@ -291,7 +256,6 @@ TRACE32_E2E_REALHW=1 cargo test --test e2e_realhw -- --ignored --nocapture
 ## 相关链接
 
 - lauterbach-trace32-mcp: https://github.com/imind-lab/lauterbach-trace32-mcp
-- 前端 TUI 上游（vendored）: opencode v1.19.5；opentui npm 包 `@opentui/core` 0.4.5
-- opentui: https://github.com/imind-lab/opentui ／ https://opentui.com/docs
+- 前端 TUI（vendored）: opencode v1.19.5；opentui npm 包 `@opentui/core` 0.4.5
+- opentui 文档: https://opentui.com/docs
 - adk-rust: https://github.com/zavora-ai/adk-rust ／ https://docs.rs/adk-rust
-- 参考实现: https://github.com/vector-ai/trace32-agent

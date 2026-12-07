@@ -1,10 +1,8 @@
 //! v1 message part modeling (M3 Task 7): translate adk event streams into
 //! opencode v1 message parts without changing the UI-facing shapes.
 //!
-//! Semantics translated line-for-line from the reference
-//! `direct/parts.py` (PartStream / ToolPairing / pure functions). The
-//! reference tests (`tests/direct/test_parts.py`) are the behavior gold
-//! standard; this module pins the same rules in Rust.
+//! Semantics: PartStream / ToolPairing / pure functions with the
+//! merge, placeholder and output-block rules pinned by the tests below.
 //!
 //! Part-stream rules: adjacent same-type text/reasoning blocks merge into one
 //! part (fewer TUI rendering jitters); type switches close the previous block
@@ -13,7 +11,7 @@
 //! and re-published as `text:""/ignored` when the first real content arrives.
 //! Out-of-band IDs come from `shape::new_id`, which is strictly increasing, so
 //! an emitted tool-output part naturally falls between its tool part and the
-//! next part (the `_id_between` property).
+//! next part.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -38,7 +36,7 @@ pub fn tool_input(args: &str) -> Value {
 
 /// Strip the LangChain ToolMessage repr shell, keeping only the body text.
 ///
-/// Port of `parts.py::clean_output`: `content=` prefix, quote-scan for a
+/// `content=` prefix, quote-scan for a
 /// plausible boundary (quote at end of line, or whitespace then `name=`),
 /// then decode the quoted literal. Double quotes go through `serde_json`
 /// (a JSON string literal); single quotes are decoded by hand — serde_json
@@ -368,8 +366,8 @@ impl PartStream {
     }
 
     /// Replace the stored copy of `part` (matched by id) and publish the
-    /// update. The Python original mutates the list element in place (parts.py
-    /// `prev["state"] = ...`); Rust clones break that aliasing, so the
+    /// update. The list element is mutated in place (`prev["state"] = ...`);
+    /// Rust clones break that aliasing, so the
     /// finished tool state must be written back explicitly or a later
     /// `GET /session/<sid>/message` hydrates a stale running state.
     pub fn update_part(&mut self, part: &Value) {

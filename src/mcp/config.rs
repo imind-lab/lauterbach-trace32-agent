@@ -1,6 +1,6 @@
 //! `mcpServers.json` parsing + cross-server tool overlap reporting (M3 Q1)。
 //!
-//! 形状沿用参考项目的 `mcpServers.json`：顶层对象，键为 server 名，值含
+//! 形状沿用 `mcpServers.json`：顶层对象，键为 server 名，值含
 //! `transport`（`stdio` | `streamable_http`，也接受 `streamable-http`）与
 //! `command`（stdio 字符串数组）或 `url`（http）。缺失/未知 → `Err` 消息含
 //! 条目名与原因（fail-closed，CLAUDE.md MCP 集成契约）。

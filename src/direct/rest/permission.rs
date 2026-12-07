@@ -4,7 +4,7 @@
 //! `decide`); unknown rids stay tolerant (200, normalized reply). The list
 //! shows live pending requests from `Core::pending_perm_meta` so the TUI can
 //! repopulate after a reconnect. `permission.replied` is published by the
-//! handler side (reference `core.py` finally block), never here — so the
+//! handler side, never here — so the
 //! card is taken down even on timeout.
 
 use serde_json::{Value, json};

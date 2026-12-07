@@ -183,8 +183,8 @@ pub fn session_update(core: &Core, sid: &str, body: &Value) -> (u16, Value) {
 }
 
 /// `GET /session/<sid>/message` — `[{"info": <v1 Message>, "parts": [...]}]`.
-/// Parts come from the part table (aligned with the reference
-/// `_session_messages`), so streamed assistant parts survive re-hydration.
+/// Parts come from the part table, so streamed assistant parts survive
+/// re-hydration.
 pub fn session_messages(core: &Core, sid: &str) -> (u16, Value) {
     let messages = core.messages.lock().unwrap();
     let parts = core.parts.lock().unwrap();
@@ -208,8 +208,8 @@ pub fn session_messages(core: &Core, sid: &str) -> (u16, Value) {
 ///
 /// M3 Task 10: with a configured model the turn is spawned as a background
 /// task (`run_turn`); without one, a `/connect` guide is published and the
-/// session idles without recording anything (reference `_reject_no_model` —
-/// an unconfigured model is a guide, not an error). A prompt while the same
+/// session idles without recording anything — an unconfigured model is a
+/// guide, not an error. A prompt while the same
 /// session already has an in-flight turn echoes the user message but does not
 /// spawn a second turn (busy guard, stderr audit line).
 pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, Value) {
@@ -258,7 +258,7 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
         "text": text,
     });
 
-    // 消息记录 info-only；parts 走 part 表（对齐参考 _session_messages）。
+    // 消息记录 info-only；parts 走 part 表。
     core.messages
         .lock()
         .unwrap()

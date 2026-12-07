@@ -1,7 +1,7 @@
 # Milestone 1 Spec — 直连后端骨架（Direct Backend Skeleton）
 
 > 状态：草案 → 本文件为**规格驱动开发（SDD）**的规格来源。所有实现任务必须能指回本文件的条目编号（FR-* / NFR-* / IF-*）。
-> 日期：2026-12-06。上游行为事实来源：`/Users/daniel/Desktop/workspace/vector-ai/trace32-agent`（只读）。
+> 日期：2026-12-06。
 
 ## 0. 背景、范围与里程碑边界
 
@@ -35,7 +35,7 @@
 - FR-1.4 `T32_PORT` 非法（非 u16）必须报错。
 
 ### FR-2 受保护内存区（regions）
-语义逐条对齐参考 `safety/regions.py`：
+受保护区语义：
 - FR-2.1 `MemoryRegion { start: u64, end: u64, name: String, access: Access }`，`end` 含端；`start<=end`，`access ∈ {ro,rw,flash,reserved}`；构造校验失败报错。
 - FR-2.2 `parse_address`：接受 `0x...`、裸十六进制（`2000`）、访问类前缀（`D:`/`P:`/`ND:` 等 1–2 字母前缀）；`int` 入参按**十进制本值**直通；非地址（符号名）→ `None`；`0x` 前缀的下划线分隔（`0x0800_0000`）须剥离；裸串（无 `0x`）**不**剥下划线（避免 `dead_beef` 被误判为地址）。
 - FR-2.3 `ProtectedRegions::defaults()`：内置 STM32-like 表三条：`flash 0x0800_0000..=0x0807_FFFF`、`system 0x1FFF_0000..=0x1FFF_F7FF (ro)`、`sram 0x2000_0000..=0x2001_FFFF (rw)`。
@@ -43,17 +43,17 @@
 - FR-2.5 `access_of(addr) -> Option<Access>` 与 `is_protected(addr) -> bool`（`ro|flash|reserved` 为受保护）。
 
 ### FR-3 工具分类（category）
-语义逐条对齐参考 `mcp/category.py`：
+工具分类语义：
 - FR-3.1 `classify_tool(name, schema_opt) -> Category`，`Category ∈ {read,exec,breakpoint,write,practice,docs,connect,periph,unknown}`。
-- FR-3.2 硬编码集合优先（精确匹配），顺序：breakpoint → write → practice → connect → docs → exec → periph → 前缀/精确 read；命中即返回。硬编码集合（与参考一致，见 IF-6）含 `list_breakpoints` 归 **breakpoint**（不是 read）。
+- FR-3.2 硬编码集合优先（精确匹配），顺序：breakpoint → write → practice → connect → docs → exec → periph → 前缀/精确 read；命中即返回。硬编码集合（见 IF-6）含 `list_breakpoints` 归 **breakpoint**（不是 read）。
 - FR-3.3 前缀判 read 用带下划线族 `read_ get_ list_ query_ search_ glob_ dump_`；裸词精确 read 集合 `{snapshot, disassemble, backtrace, ping}`。裸词不得用 `startswith` 前缀匹配。
 - FR-3.4 硬编码未命中才走 schema 启发式回退：`properties` 含 write-like 字段（`value/new_value/new_state/data/payload/bytes`）或（同时含 `address` 与 `value`）→ write；名字含 `go/run/step/break/reset/trace/halt` token → exec；前缀/精确 read 命中 → read；否则 **unknown（fail-closed）**。write 判定先于 exec 判定。
-- FR-3.5 精确工具名：暂停执行工具是 **`break_`**（不是 `break`）。参考硬编码 exec 集合里写的是 `break`（Python 版工具名），**本项目以 broker 真实名 `break_` 为准**，需在 FR-3.2 exec 集合里用 `break_`；同时保留 `break` 不引入（不存在的工具名不列入）。
+- FR-3.5 精确工具名：暂停执行工具是 **`break_`**（不是 `break`）。**本项目以 broker 真实名 `break_` 为准**，需在 FR-3.2 exec 集合里用 `break_`；同时保留 `break` 不引入（不存在的工具名不列入）。
 
 ### FR-4 档位派生（tiering）
-语义逐条对齐参考 `safety/tiering.py`：
+三档派生语义：
 - FR-4.1 `apply_profile(all_tools, profile, regions, probe_opt) -> TierResult { kept: Vec<String>, excluded: HashSet<String>, interrupt: HashMap<String, Gate> }`。
-- FR-4.2 write / practice 类：仅 `full` 档保留，否则排除。保留时：**地址敏感写**（`write_memory_typed`/`write_variable`/`write_memory`，或 schema 推断为 write 且带 `address|expr|expression` 字段）→ 地址门 gate；其余 write/practice（含 `run_command`）→ 泛 gate（always 需审批）。**M1 截断**：参考实现的 `run_command` 首词白名单（配置调试器/只读查询命令免审批，见 `safety/commands.py`）留 M2，M1 一律泛 gate——不影响分级正确性，只影响审批频率。
+- FR-4.2 write / practice 类：仅 `full` 档保留，否则排除。保留时：**地址敏感写**（`write_memory_typed`/`write_variable`/`write_memory`，或 schema 推断为 write 且带 `address|expr|expression` 字段）→ 地址门 gate；其余 write/practice（含 `run_command`）→ 泛 gate（always 需审批）。**M1 截断**：`run_command` 首词白名单（配置调试器/只读查询命令免审批）留 M2，M1 一律泛 gate——不影响分级正确性，只影响审批频率。
 - FR-4.3 exec / breakpoint 类：`readonly` 排除；`control`+`full` 保留。`go`/`run_until`/`reset` 加 gate（两档都加）；`control/full` 下 `step*`/`break_`/`go_up`/`go_return` 自动放行；不属于硬编码 exec 表的 schema 推断 exec → 保守 gate。
 - FR-4.4 unknown 工具、或 periph 写工具（`load_per_file`/`set_practice_macro`）：`readonly`/`control` 排除，`full` 保留并 gate（fail-closed）。
 - FR-4.5 read / docs / connect / 只读 periph：所有档保留、不 gate。
@@ -66,7 +66,7 @@
 - FR-5.3 `iter_lines`：按 `\n` 切行逐行产出，坏行跳过；末尾无换行尾巴也产出。
 
 ### FR-6 事件与会话数据形状（shape）
-逐条对齐参考 `direct/modeling.py`：
+v1 事件翻译语义：
 - FR-6.1 常量：`PROVIDER_ID="t32"`、`MODEL_ID="trace32"`、`AGENT_ID="trace32"`、`PROJECT_ID="t32proj"`、`VERSION="1.19.5"`；`DIRECTORY = 当前工作目录`（反斜杠一律转正斜杠）。
 - FR-6.2 `legacy_frame(event_type, data) -> { "payload": { "id", "type", "properties" } }`（v1 订阅形状）；`id` 单调递增（`<prefix>_<17位数字>`）。
 - FR-6.3 `make_session(id, title) -> Session`：字段 `id/slug/projectID/directory/path/title/agent/model/version/cost/tokens/time`（形状见 IF-8）。
@@ -99,9 +99,9 @@
 - FR-9.3 `trace32-cli`：M1 仅为占位可执行（`--version`、`--one "<text>"` 打印占位响应并退出 0），供 CI 冒烟。
 
 ### FR-10 前端 vendored TUI（vendor）
-- FR-10.1 从参考 `tui/upstream/` vendored 一份到本仓 `tui/upstream/`，保留构建必需包（`packages/tui`、`packages/opencode`、`packages/core`、`packages/plugin`、`packages/sdk`、`packages/ui`），裁掉非构建目标（`app/console/web/docs/desktop/storybook/...`）。
+- FR-10.1 vendored opencode TUI 到本仓 `tui/upstream/`，保留构建必需包（`packages/tui`、`packages/opencode`、`packages/core`、`packages/plugin`、`packages/sdk`、`packages/ui`），裁掉非构建目标（`app/console/web/docs/desktop/storybook/...`）。
 - FR-10.2 **唯一适配点**：`packages/opencode/src/cli/tui/direct.ts` 的 `spawn(...)` 行改为 spawn 本仓 Rust 后端二进制（`process.env.T32_BACKEND_BIN ?? "trace32-agent"`，参数 `["--direct"]`）；`direct.ts` 其余逻辑逐字不动。
-- FR-10.3 **首页 placeholder 改为调试场景文案**（仅改**本仓 vendored 副本** `packages/tui/src/routes/home.tsx`，不改参考 checkout）：normal 三项改为调试语义，shell 三项保留。
+- FR-10.3 **首页 placeholder 改为调试场景文案**（仅改**本仓 vendored 副本** `packages/tui/src/routes/home.tsx`）：normal 三项改为调试语义，shell 三项保留。
 - FR-10.4 品牌：vendored `brand.ts` 常量默认继承；M1 不改品牌（留后续）。
 
 ## 3. 非功能需求（NFR）
@@ -134,12 +134,12 @@
 - `GET /agent` → `200 [ { "name"/"id": ..., ...} ]`（至少含 `name` 或 `id`）。
 - `GET /config` → `200 {"theme":"opencode","model":<str>,"agent":{"trace32":{"mode":"primary"}},"keybinds":{},"mcp":{},"autoupdate":false,"share":"disabled"}`。
 
-> 实现者注意：精确字段以参考实现为准（`direct/rest/providers.py`、`direct/rest/misc.py`、`direct/modeling.py` 的 `make_provider_v1`/`make_agent_v1`/`default_selection`/`envelope`）。M1 只需「形状合法、类型正确、可被 SDK `throwOnError` 通过」，字段取参考的稳定子集即可，但**类型不能错**（数组必须是数组、对象必须是对象）。
+> 实现者注意：精确字段以 v1 形状为准（`make_provider_v1`/`make_agent_v1`/`default_selection`/`envelope`）。M1 只需「形状合法、类型正确、可被 SDK `throwOnError` 通过」，字段取稳定子集即可，但**类型不能错**（数组必须是数组、对象必须是对象）。
 
 ### IF-5 环境变量
 见 FR-1.2。启动器注入：`T32_DIRECT_BACKEND=1`、`T32_BACKEND_BIN`、`T32_DIRECT_CWD`、`TRACE32_LOG_DIR`。
 
-### IF-6 分类硬编码表（与参考一致，`break`→`break_`）
+### IF-6 分类硬编码表（`break`→`break_`）
 - breakpoint：`set_breakpoint delete_breakpoint list_breakpoints set_breakpoint_at_symbol clear_breakpoint`
 - write：`write_register write_memory_typed write_variable write_memory write_project_file`（+ KB 写 `record_experience`，M1 可省）
 - practice：`run_command run_practice_script evaluate_function evaluate_expression`
@@ -187,7 +187,7 @@
 
 ## 7. 风险与红线
 
-- **R-1 bun 版本**：参考钉 `bun@1.4.4`，本机 `bun 1.3.13`。裁定：vendored 源码保持上游 `package.json` 的 `packageManager: bun@1.4.4` 不动；本机用 1.3.13 做冒烟，若 JSX/Solid 插件在这版跑不起来，记录并升级 bun（不降级源码约束）。**不阻塞 Rust 侧测试**。
+- **R-1 bun 版本**：钉 `bun@1.4.4`，本机 `bun 1.3.13`。裁定：vendored 源码保持 `package.json` 的 `packageManager: bun@1.4.4` 不动；本机用 1.3.13 做冒烟，若 JSX/Solid 插件在这版跑不起来，记录并升级 bun（不降级源码约束）。**不阻塞 Rust 侧测试**。
 - **R-2 无 git 仓库**：本目录当前不是 git 仓库。裁定：`git init` 建库（首次提交脚手架），以便 TDD 的 commit 纪律与 SDD ledger。工作直接在项目根进行（无独立 worktree——整个目录即项目，无隔离对象）。
 - **R-3 prompt 不执行**：M1 的 prompt 只落库不驱动 LLM（FR-7.5）。这是**显式截断**；TUI 会显示用户消息但无 assistant 回复。验收以此为准，不视为缺陷。
 - **红线（REST 形状）**：见 FR-7.3。bootstrap 关键路由返回错类型会杀死 TUI 进程。
