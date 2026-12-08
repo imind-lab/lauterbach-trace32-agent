@@ -1,4 +1,4 @@
 /target
 .superpowers/
-tui/upstream/node_modules
+node_modules
 /.trace32

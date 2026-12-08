@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **前后端分离**（两个进程，靠一条 NDJSON 管道通信）：
 
-- **前端（TUI）**：vendored 的 opencode TUI（`tui/upstream/`，opencode v1.19.5）——TypeScript/TSX + Solid JS 源码，由 **bun 1.4.4** 运行。界面元素、侧栏、对话框、主题、键位表沿用 vendored 源码，见「前端：vendored TUI」。
+- **前端（TUI）**：依赖 **agent-tui**（opencode v1.19.5 的 fork 裁剪库；git submodule `tui/agent-tui` 钉 tag `v0.1.0`）——TypeScript/TSX + Solid JS 源码，由 **bun 1.4.4** 运行。界面元素、侧栏、对话框、主题、键位表沿用库内源码，见「前端：agent-tui」。
 - **后端（agent）**：**Rust** 实现（adk-rust 编排 + lauterbach-trace32-mcp），以**直连 NDJSON 协议**把事件与 REST 应答喂给 TUI 进程，见「直连协议契约」。
 
 交付形态两种，共用同一套 agent 核心与安全策略：
@@ -22,34 +22,34 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 | 组成 | 选型 | 约束 |
 |---|---|---|
-| 前端 TUI | opencode TUI **vendored 源码**（`tui/upstream/`，opencode v1.19.5） | TS/TSX + Solid；`@opentui/core` / `@opentui/keymap` / `@opentui/solid` **0.4.5**（catalog 钉死）；bun **1.4.4** |
+| 前端 TUI | opencode TUI（agent-tui git 依赖：`tui/agent-tui` submodule @ tag `v0.1.0`，opencode v1.19.5 fork） | TS/TSX + Solid；`@opentui/core` / `@opentui/keymap` / `@opentui/solid` **0.4.5**（catalog 钉死）；bun **1.4.4** |
 | 后端语言 | Rust **edition 2024** | 工作区 `rust-version = "1.100"`（见下） |
 | Agent 框架 | [adk-rust](https://github.com/zavora-ai/adk-rust) 3.0（crates.io `adk-rust`） | 要求 1.95；用 `minimal` + 按需 feature |
 | MCP 工具 | [lauterbach-trace32-mcp](https://github.com/imind-lab/lauterbach-trace32-mcp)（Rust，51 个工具 + 2 个 MCP Resources） | 要求 1.100；`publish = false`，未上 crates.io |
 
 后端 MSRV 取 **1.100**：adk-rust(1.95) < lauterbach-trace32-mcp(1.100)。（前端是 TS，不参与 Cargo MSRV；它自己的工具链约束是 bun 1.4.4。）
 
-> 说明：前端「使用 opentui」通过 **npm 包 `@opentui/core` 0.4.5**（由 vendored opencode TUI 引入）满足。**不再**把 Rust `opentui` crate 当作 UI 层——Rust crate 无 dialog/toast/主题库，无法复刻 opencode 的界面与交互。
+> 说明：前端「使用 opentui」通过 **npm 包 `@opentui/core` 0.4.5**（由 agent-tui 引入）满足。**不再**把 Rust `opentui` crate 当作 UI 层——Rust crate 无 dialog/toast/主题库，无法复刻 opencode 的界面与交互。
 
-## 前端：vendored TUI
+## 前端：agent-tui（git 依赖）
 
-**目标**：界面元素、侧栏分区、对话框族、主题、键位表沿用 vendored 源码，**尽量不改**，只保留一个适配点（见下）。
+**目标**：界面元素、侧栏分区、对话框族、主题、键位表沿用 agent-tui 库内源码（opencode v1.19.5 行为保持的原样继承），**尽量不改**，只保留一个适配点（见下）。
 
-- 工作区包：`packages/tui`（界面本体）、`packages/opencode`（`cli/tui/direct.ts` 直连运输层在此）、`packages/core`、`packages/plugin`、`packages/sdk`、`packages/ui`（非构建目标包已裁掉）。
-- 根 `package.json` 的 `workspaces.catalog` 钉死 `@opentui/core|keymap|solid = 0.4.5`、`packageManager: bun@1.4.4`。
-- `tui/upstream/bunfig.toml` 里配好了 Solid JSX 插件，bun 直接把 TSX 跑起来（**不需要**先编译成 JS/`.exe`）。
+- 库内包：`tui/agent-tui/packages/{tui,opencode,core,plugin,sdk/js,ui}`（agent-tui 已裁到 6 包）。主仓根 `package.json` 的 `workspaces.packages` **显式列出这 6 包**并把 `workspaces.catalog` 拷到主仓根——bun 对跨依赖的 `workspace:*` / `catalog:` 协议不解析（`github:` git 依赖与 `file:` 本地依赖实测均失败），**消费必须走 workspace member**。
+- `tui/agent-tui` 是 **git submodule**（pin tag `v0.1.0`）：新检出先 `git submodule update --init`，再在仓库根 `bun install`。升级 agent-tui：`cd tui/agent-tui && git fetch && git checkout <新 tag>`，核对主仓根 catalog 与 agent-tui 根一致后提交 submodule 指针。
+- `tui/agent-tui/bunfig.toml` 里配好了 Solid JSX 插件，bun 直接把 TSX 跑起来（**不需要**先编译成 JS/`.exe`）。
 
 **适配点**：`packages/opencode/src/cli/tui/direct.ts` 的 `createDirectTransport()` 里 spawn **Rust 后端可执行文件**（`spawn(T32_BACKEND_BIN ?? "trace32-agent", ["--direct"], { cwd, stdio: ["pipe","pipe","pipe"] })`，stderr→`TRACE32_LOG_DIR/direct.log`、`windowsHide`）。除这行 spawn 外，`direct.ts` 的其余逻辑（hello 超时、rest 关联表、内存 fetch、事件缓冲）不动——NDJSON 线协议由后端保持字节兼容。
 
-> vendored 源码里**其余 UI 一律不改**。若确需改面板，改动落 `packages/tui/src` 对应组件，并在此文件记录原因。
+> agent-tui 库内 UI 一律不改（主仓不含 UI 源码；若确需改面板，改在 agent-tui 仓，并在此文件记录原因与 diff 面）。
 
 **运行方式**：
 
-- 开发/常规：`cd tui/upstream && bun install`，再由启动器执行 `bun src/index.ts attach http://t32.direct`（工作目录 `tui/upstream/packages/opencode`）。`http://t32.direct` 是 TUI 进程内的**虚拟地址**，所有请求被 `direct.ts` 的内存 fetch 拦截，不真发网络。
-- 可选单文件二进制（目标机无 bun 时）：`bash tui/build.sh` → `dist/tui/sudo-tui-<platform>-<arch>`；启动器按 `T32_TUI_BIN` 或 `~/.local/bin` 发现。
+- 开发/常规：`git submodule update --init`（仅新检出需要）+ 仓库根 `bun install`，再由启动器执行 `bun src/index.ts attach http://t32.direct`（工作目录 `tui/agent-tui/packages/opencode`）。`http://t32.direct` 是 TUI 进程内的**虚拟地址**，所有请求被 `direct.ts` 的内存 fetch 拦截，不真发网络。
+- ~~可选单文件二进制~~：**已废弃**（2026-12-08 随 agent-tui 迁移废除；`tui/build.sh` / `T32_TUI_BIN` 本仓从未实现，仅文档化废弃处理，不再提供）。
 - 品牌：vendored 的 `brand.ts`（`BRAND_NAME`/`BRAND_VERSION`/`BRAND_LABEL`）为编译期常量；若要自有品牌须自行构建，别在各组件里散改文案。
 
-默认键位、33 个主题 JSON、侧栏 42 列宽度、对话框栈、`prompt.max_width`（默认 75，`auto` = max(75, 70% 终端宽)）、会话标题取首行 30 字等细节**随源码一起，不再手抄**。需要核对默认值时的唯一事实来源是 vendored 的 `packages/tui/src/config/keybind.ts`（leader 默认 `ctrl+x`，超时 2000 ms）与 `config/index.tsx`（`LeaderTimeoutDefault = 2000`）——**不要**在别处另建一份键位表。
+默认键位、33 个主题 JSON、侧栏 42 列宽度、对话框栈、`prompt.max_width`（默认 75，`auto` = max(75, 70% 终端宽)）、会话标题取首行 30 字等细节**随 agent-tui 源码一起，不再手抄**。需要核对默认值时的唯一事实来源是 agent-tui 的 `tui/agent-tui/packages/tui/src/config/keybind.ts`（leader 默认 `ctrl+x`，超时 2000 ms）与 `config/index.tsx`（`LeaderTimeoutDefault = 2000`）——**不要**在别处另建一份键位表。
 
 ## 直连协议契约（后端必须逐字节兼容）
 
@@ -82,16 +82,16 @@ TUI 侧 `direct.ts` 只认一条 NDJSON 管道；Rust 后端必须实现 `direct
 | `T32_DIRECT_BACKEND=1` | 让 `attach` 走直连运输层（`cli/tui/direct.ts`），不走 HTTP |
 | `T32_BACKEND_BIN` | Rust 后端可执行文件路径（适配后的 `direct.ts` spawn 用；不设则用 PATH 上的 `trace32-agent`） |
 | `T32_DIRECT_CWD` | 后端工作目录（TUI workspace，`mcpServers.json` 相对它解析） |
-| `T32_TUI_BIN` | 显式指向 vendored TUI 的单文件二进制（可选；否则用 `bun src/index.ts`） |
+| `T32_TUI_BIN` | **已废弃**（文档化废弃：单文件二进制随 agent-tui 迁移废除，本仓从未实现）；启动器固定走 `bun src/index.ts` |
 | `T32_SERVERS` / `T32_PROFILE` | MCP 配置路径 / 权限档位 |
 | `TRACE32_LOG_DIR` | 后端 stderr 日志目录（`direct.log`，TUI 全屏绘制，stderr 不能进终端） |
-| `T32_DIRECT_STATE` / `T32_TUI_STATUS` | per-workspace 状态（同机并发实例隔离） |
+| `T32_DIRECT_STATE` / `TUI_STATUS` | per-workspace 状态（同机并发实例隔离；`TUI_STATUS` 是 agent-tui 通用化后的名字，原名 `T32_TUI_STATUS`） |
 
 ## 架构与进程模型
 
 ```
 trace32-agent（启动器）
-  └─ exec: bun src/index.ts attach http://t32.direct   （工作目录 tui/upstream/packages/opencode）
+  └─ exec: bun src/index.ts attach http://t32.direct   （工作目录 tui/agent-tui/packages/opencode）
        │
        │  TUI 进程内 @opentui/core 渲染；direct.ts 拦截所有 fetch
        │
@@ -109,7 +109,7 @@ trace32-agent（启动器）
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- 后端是**独立进程**，不依赖 TUI 的语言/渲染层；TUI 是 vendored TS，不依赖 Rust。二者只通过 NDJSON 管道通信。
+- 后端是**独立进程**，不依赖 TUI 的语言/渲染层；TUI 是独立 TS 库（agent-tui），不依赖 Rust。二者只通过 NDJSON 管道通信。
 - 后端内部：UI 相关的一切（渲染、按键）都不在 Rust 侧；Rust 只负责 agent、安全策略、MCP、以及把事件翻译成 opencode v1 事件形状喂给 TUI。
 
 起步模块布局（Rust 侧；新增顶层模块前先确认边界）：
@@ -123,7 +123,7 @@ src/
   mcp/                 # mcpServers.json / config.json 解析、connector、工具分类
   safety/              # profile、ToolPolicy、regions、approval、audit
   config/              # CLI 参数 + env + 配置文件的解析与优先级
-tui/upstream/          # vendored opencode TUI（TS/TSX + Solid，bun 1.4.4）——尽量不改
+tui/agent-tui/       # agent-tui 前端库（git submodule @ tag v0.1.0，bun workspace member）——尽量不改
   packages/tui/src/    # 界面源码：routes / feature-plugins/sidebar / ui(dialog*) / config/keybind.ts / theme
   packages/opencode/src/cli/tui/direct.ts  # 直连运输层（仅适配 spawn 那一行）
 ```
@@ -178,7 +178,7 @@ tui/upstream/          # vendored opencode TUI（TS/TSX + Solid，bun 1.4.4）�
 | `T32_HINTS` | — | 调试提示文件或目录（目录读其中的 `AGENTS.md`），作为 `trace32://hints` |
 | `TRACE32_ENV_FILE` | — | 显式指定唯一 `.env`，跳过搜索链 |
 
-前端/直连专用变量（`T32_DIRECT_BACKEND` / `T32_BACKEND_BIN` / `T32_TUI_BIN` / `T32_DIRECT_CWD` / `TRACE32_LOG_DIR` 等）见「直连协议契约」表。
+前端/直连专用变量（`T32_DIRECT_BACKEND` / `T32_BACKEND_BIN` / `T32_DIRECT_CWD` / `TRACE32_LOG_DIR` 等；`T32_TUI_BIN` 已废弃）见「直连协议契约」表。
 
 模型侧用 adk 的 `OpenAICompatible`（`OpenAICompatibleConfig::new(key, model).with_base_url(url)`）覆盖本地/兼容端点；云端模型按 adk 的 provider feature 接入。**不要**为了统一端点自己写 HTTP 客户端。
 
@@ -195,11 +195,12 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 cargo deny check licenses        # 依赖许可门禁（需安装 cargo-deny）
 
-# 前端（vendored TUI，bun 1.4.4）
-cd tui/upstream && bun install                     # 一次性装依赖
-bun src/index.ts --version                          # 冒烟：跑得起来
-bun src/index.ts attach http://t32.direct           # TUI 本体（工作目录 packages/opencode）
-bash tui/build.sh                                   # 可选：打单文件二进制（目标机无 bun 时）
+# 前端（agent-tui，bun 1.4.4）
+git submodule update --init                     # 拉取 tui/agent-tui（tag v0.1.0，仅新检出需要）
+bun install                                     # 根 workspace 安装依赖（含 agent-tui 6 包）
+cd tui/agent-tui/packages/opencode && bun src/index.ts --version   # 冒烟：跑得起来
+bun src/index.ts attach http://t32.direct       # TUI 本体（工作目录 tui/agent-tui/packages/opencode）
+# （单文件二进制已废弃，见「前端：agent-tui」）
 
 # 端到端
 trace32-agent --profile readonly --servers mcpServers.json   # 启动器拉起 TUI → spawn 后端
@@ -239,23 +240,23 @@ TRACE32_E2E_REALHW=1 cargo test --test e2e_realhw -- --ignored --nocapture
 
 - **直连协议契约测试（最重要）**：写一个假 TUI（或直接驱动后端二进制），断言首帧 `hello`、`server.connected` + 会话回放、`rest`→`rest_reply`（含 `id` 关联）、坏帧忽略、单帧异常回 500、`quit`/EOF 优雅退出、stdout 杂 print 不进帧流。REST 形状红线（`/config/providers` 等 200 合法、未实现路由 404）单独断言。
 - **纯逻辑必须有单元测试**：地址/保护区解析、工具分类、profile 派生规则、审批去重、审计裁剪、v1 事件翻译。
-- **前端**：vendored TUI 自带 `packages/tui/test`；如改面板，用其测试框架断言渲染，不要另造 mock 层。默认键位/主题以 vendored 源码为唯一事实来源，不手抄快照（若要冻结对照，从 `config/keybind.ts` 生成）。
+- **前端**：agent-tui 自带 `tui/agent-tui/packages/tui/test`；如改面板（须在 agent-tui 仓），用其测试框架断言渲染，不要另造 mock 层。默认键位/主题以 agent-tui 源码为唯一事实来源，不手抄快照（若要冻结对照，从 `config/keybind.ts` 生成）。
 - **MCP 集成用测试桩**：在 `tests/` 或 `examples/` 放一个最小 stdio MCP server（dev-dependency 启用 `rmcp` 的 server feature），模拟 51 工具中的读/写/错误/超时分支，驱动真实 `McpToolset` + `Runner`，断言策略与审批路径。真实 TRACE32 只做 `#[ignore]` 联调。
 - **契约测试**：`mcpServers.json` 形状、配置优先级、错误 JSON 形状、`break_` 等精确工具名，用冻结断言钉住；新增工具或改分类表必须同步更新。
 
 ## 开发约定
 
 - **规范先行 + TDD（强制）**：严格遵循上文「开发方法」：Spec → Red → Green → Refactor，先写失败测试再实现，行为变更必带测试变更。
-- **前端尽量不动 vendored 源码**：UI 相关改动优先靠移植时的原样继承；确需改，落 `packages/tui/src` 并在本文件记录。直连适配只允许改 `direct.ts` 的 spawn 那一行。
+- **前端尽量不动 agent-tui 源码**：主仓只消费 git 引用；确需改面板，改在 agent-tui 仓（升级手册记录 diff 面），并在此文件记录。直连适配只允许改 `direct.ts` 的 spawn 那一行。
 - **提交门槛**：`cargo test` 全绿 + `cargo clippy --all-targets -- -D warnings` + `cargo fmt --check` 三者通过才算完成；动了前端则 `bun install` + TUI 冒烟通过。
 - **禁止自动 `git push`**：可以本地 commit，只有用户明确要求时才推送。
 - **署名**：`Cargo.toml` 的 `authors` 只写真实人类作者（`cargo new` 的默认作者字段要检查）。Claude / Claude Code 及任何 AI 工具**不得**出现在 `CONTRIBUTORS.md`、README 的 Contributors、`authors`，或 git 提交的 `Co-Authored-By` / 生成声明中。
-- **不引入的东西**：把 Rust `opentui` crate 当 UI 层（前端是 vendored TS TUI）、web server 监听端口（直连只有一对管道，无 REST/SSE 对外）、对 broker 内部模块的直接链接、在协议帧写路径外碰 stdout。
+- **不引入的东西**：把 Rust `opentui` crate 当 UI 层（前端是独立 TS 库 agent-tui）、web server 监听端口（直连只有一对管道，无 REST/SSE 对外）、对 broker 内部模块的直接链接、在协议帧写路径外碰 stdout。
 - **出错处理**：库层用 `thiserror` 分层错误；agent 路径不 `unwrap`/`expect` 用户输入；MCP 的结构化错误原样传给模型，不吞 `suggestion`；策略拒绝要给出可操作原因。
 
 ## 相关链接
 
 - lauterbach-trace32-mcp: https://github.com/imind-lab/lauterbach-trace32-mcp
-- 前端 TUI（vendored）: opencode v1.19.5；opentui npm 包 `@opentui/core` 0.4.5
+- 前端 TUI: agent-tui（https://github.com/imind-lab/agent-tui，opencode v1.19.5 fork）；opentui npm 包 `@opentui/core` 0.4.5
 - opentui 文档: https://opentui.com/docs
 - adk-rust: https://github.com/zavora-ai/adk-rust ／ https://docs.rs/adk-rust

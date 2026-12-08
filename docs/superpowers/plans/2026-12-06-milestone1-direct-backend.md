@@ -59,7 +59,7 @@ src/
   direct/server.rs               # Task 8
 tests/
   direct_protocol.rs             # Task 10（驱动二进制）
-tui/upstream/                    # Task 11（vendored）
+tui/agent-tui/                  # Task 11（前端库，git submodule @ tag v0.1.0；原 vendored 树 2026-12-08 迁移为 agent-tui 依赖）
 ```
 
 ---
@@ -73,7 +73,7 @@ tui/upstream/                    # Task 11（vendored）
 - Produces: 可编译的空 crate；`src/safety/mod.rs` 里定义 `pub enum SafetyProfile { Readonly, Control, Full }`，带 `impl FromStr`（`"readonly"|"control"|"full"`，非法→Err）和 `impl Display`。`lib.rs` 声明 `pub mod config; pub mod safety; pub mod direct;`。所有桩文件 `pub fn _placeholder() {}`，保证编译通过。
 - Produces: `Cargo.toml` 含 `[package] name="trace32-agent" version="0.1.0" edition="2024" rust-version="1.100"`，`authors = ["Daniel Song"]`；`[dependencies] serde={version="1",features=["derive"]} serde_json="1"`；`[target.'cfg(unix)'.dependencies] libc="0.2"`；`[[bin]] name="trace32-agent" path="src/main.rs"`，`[[bin]] name="trace32-cli" path="src/bin/trace32-cli.rs"`。
 
-- [ ] **Step 1: 初始化 git 仓库**（R-2）；写 `.gitignore`（`/target`、`.superpowers/`、`tui/upstream/node_modules`）。
+- [ ] **Step 1: 初始化 git 仓库**（R-2）；写 `.gitignore`（`/target`、`.superpowers/`、`node_modules`）。
 - [ ] **Step 2: 写 `Cargo.toml`**（如上）。
 - [ ] **Step 3: 写 `src/lib.rs` + 各模块桩 + `SafetyProfile` 定义。**
 - [ ] **Step 4: 写 `src/main.rs` / `src/bin/trace32-cli.rs` 空桩 `fn main() {}`。**
@@ -492,7 +492,7 @@ fn tools() -> Vec<String> { ["read_memory","get_state","set_breakpoint","break_"
 **Interfaces:**
 - Consumes: `crate::direct::server::run_server`；`crate::config::load`。
 - Produces:
-  - `src/main.rs`：解析 `std::env::args()`；含 `--direct` → `std::process::exit(direct::server::run_server())`；否则→launcher：读 `Config`，设 `T32_DIRECT_BACKEND=1`/`T32_BACKEND_BIN`(自身路径)/`T32_DIRECT_CWD`/`TRACE32_LOG_DIR`，`Command::new("bun").args(["src/index.ts","attach","http://t32.direct"]).current_dir("tui/upstream/packages/opencode")`，spawn+wait，返回其退出码；前置检查（bun 存在、`tui/upstream/node_modules` 存在）失败→打印指引+退出 2。
+  - `src/main.rs`：解析 `std::env::args()`；含 `--direct` → `std::process::exit(direct::server::run_server())`；否则→launcher：读 `Config`，设 `T32_DIRECT_BACKEND=1`/`T32_BACKEND_BIN`(自身路径)/`T32_DIRECT_CWD`/`TRACE32_LOG_DIR`，`Command::new("bun").args(["src/index.ts","attach","http://t32.direct"]).current_dir("tui/agent-tui/packages/opencode")`，spawn+wait，返回其退出码；前置检查（bun 存在、`node_modules` 存在）失败→打印指引+退出 2。
   - `src/bin/trace32-cli.rs`：`--version` 打印版本；`--one "<text>"` 打印占位响应（`"[m1] would run: <text>"`）退出 0。
 - [ ] **Step 1: 实现 `src/main.rs`（含 `--direct` 分支）与 `src/bin/trace32-cli.rs`。**
 - [ ] **Step 2: `cargo build` 通过；`cargo run --bin trace32-cli -- --version` 输出版本。**
@@ -558,20 +558,20 @@ use std::process::{Command, Stdio};
 
 ---
 
-### Task 11: Vendored TUI + 适配 + 调试文案
+### Task 11: 前端 TUI（agent-tui git 依赖；原 vendored 步骤 2026-12-08 迁移，见 docs/superpowers/plans/2026-12-08-agent-tui-extraction.md）
 
 **Files:**
-- Create: `tui/upstream/`（vendored opencode TUI，按裁剪集）
-- Modify: `tui/upstream/packages/opencode/src/cli/tui/direct.ts`（仅 spawn 行）、`tui/upstream/packages/tui/src/routes/home.tsx`（仅 placeholder normal）
+- Create: `tui/agent-tui/`（git submodule，pin tag `v0.1.0`；opencode v1.19.5 fork 裁剪库，6 包）+ 根 `package.json`（bun workspace 引用 6 包 + catalog）
+- Modify: `tui/agent-tui/packages/opencode/src/cli/tui/direct.ts`（仅 spawn 行；已在 agent-tui 仓完成）、`tui/agent-tui/packages/tui/src/routes/home.tsx`（仅 placeholder normal；已在 agent-tui 仓完成）
 
 **Interfaces:**
 - 无 Rust 接口；运行时 spawn `T32_BACKEND_BIN ?? "trace32-agent" --direct`。
 
-- [ ] **Step 1: 复制 `tui/upstream/` 到本仓**（保留 `packages/{tui,opencode,core,plugin,sdk,ui}` + 根 `package.json`/`bun.lock`/`bunfig.toml`/`tsconfig.json`；裁掉 `packages/{app,console,web,docs,desktop,storybook,enterprise,slack,...}` 与 README 多语种）。用 `rsync -a --exclude` 或 `cp`。
-- [ ] **Step 2: 改 `direct.ts` spawn 行**：把 `spawn(python, args, {...})` 改为 `spawn(process.env.T32_BACKEND_BIN ?? "trace32-agent", ["--direct"], { cwd, stdio:["pipe","pipe","pipe"], windowsHide:true })`；删除 `backendModule`/`python`/`args` 相关行；其余逻辑不动。
-- [ ] **Step 3: 改 `home.tsx` placeholder normal** 为调试文案：`["Where did the firmware crash?","Dump 64 bytes at D:0x20000000","Set a breakpoint at main and run"]`（仅本仓副本；shell 三项保留）。
-- [ ] **Step 4: 冒烟**：`cd tui/upstream && bun install`（尽力）；`bun src/index.ts --version`。若因 bun 1.3.13 版本不符失败，记录到 ledger（R-1），不阻塞 Rust。前端冒烟不纳入 `cargo test`。
-- [ ] **Step 5: Commit** `feat(tui): vendor opencode TUI, wire direct backend, debug placeholders`。
+- [x] **Step 1: 以 git 依赖引入 agent-tui**（git submodule `tui/agent-tui` @ tag `v0.1.0`；主仓根 `package.json` 的 `workspaces.packages` 显式列出 agent-tui 6 包、`workspaces.catalog` 从 agent-tui 根拷贝——bun 不解析跨依赖 `workspace:*`/`catalog:`）。新检出：`git submodule update --init` + 根目录 `bun install`。
+- [x] **Step 2: 改 `direct.ts` spawn 行**（在 agent-tui 仓）：`spawn(process.env.T32_BACKEND_BIN ?? "trace32-agent", ["--direct"], { cwd, stdio:["pipe","pipe","pipe"], windowsHide:true })`；删除 `backendModule`/`python`/`args` 相关行；其余逻辑不动。
+- [x] **Step 3: 改 `home.tsx` placeholder normal** 为调试文案（在 agent-tui 仓）：`["Where did the firmware crash?","Dump 64 bytes at D:0x20000000","Set a breakpoint at main and run"]`；shell 三项保留。
+- [x] **Step 4: 冒烟**：根目录 `bun install`（submodule 需已 init）；`cd tui/agent-tui/packages/opencode && bun src/index.ts --version`。前端冒烟不纳入 `cargo test`。
+- [x] **Step 5: Commit** `feat(tui): wire direct backend transport, debug placeholders`（2026-12-08：vendored 树迁移为 agent-tui git 依赖，见 Task 7）。
 
 ---
 

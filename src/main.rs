@@ -3,7 +3,8 @@
 //! `--direct` runs the NDJSON direct backend (spawned by the TUI). The default
 //! mode is the launcher: it verifies prerequisites, injects the direct-backend
 //! environment, then spawns `bun src/index.ts attach http://t32.direct` inside
-//! the vendored TUI and waits for it.
+//! the agent-tui frontend (`tui/agent-tui`, git submodule pinned to tag v0.1.0)
+//! and waits for it.
 
 use std::path::Path;
 use std::process::Command;
@@ -25,9 +26,9 @@ fn main() {
 
 fn guidance(opencode_dir: &Path) -> String {
     format!(
-        "无法启动 TUI：缺 vendored 前端（{}）。\n\
-         1) 本仓库应包含 tui/upstream/（vendored opencode TUI）；\n\
-         2) 在该目录执行 `bun install`（需要 bun，见 https://bun.sh）；\n\
+        "无法启动 TUI：缺前端依赖（{}）。\n\
+         1) 若 tui/agent-tui 不存在：先 `git submodule update --init` 拉取 agent-tui（tag v0.1.0）；\n\
+         2) 在仓库根目录执行 `bun install`（需要 bun，见 https://bun.sh）；\n\
          3) 安装后重新运行 `trace32-agent`。",
         opencode_dir.display()
     )
@@ -35,12 +36,12 @@ fn guidance(opencode_dir: &Path) -> String {
 
 fn launch() -> Result<i32, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("无法确定当前目录: {e}"))?;
-    let opencode_dir = cwd.join("tui/upstream/packages/opencode");
-    let tui_root = cwd.join("tui/upstream");
+    let tui_root = cwd.join("tui/agent-tui");
+    let opencode_dir = tui_root.join("packages/opencode");
     if !opencode_dir.is_dir() {
         return Err(guidance(&opencode_dir));
     }
-    if !tui_root.join("node_modules").is_dir() {
+    if !cwd.join("node_modules").is_dir() {
         return Err(guidance(&opencode_dir));
     }
     // bun must be on PATH.
@@ -51,7 +52,8 @@ fn launch() -> Result<i32, String> {
         .unwrap_or(false);
     if !bun_ok {
         return Err(
-            "未找到 bun 可执行文件（需要 bun 1.4.4 运行 vendored TUI，见 https://bun.sh）。".into(),
+            "未找到 bun 可执行文件（需要 bun 1.4.4 运行 agent-tui 前端，见 https://bun.sh）。"
+                .into(),
         );
     }
 

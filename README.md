@@ -4,7 +4,7 @@
 
 **前后端分离**（两个进程靠一条 NDJSON 管道通信）：
 
-- **前端（TUI）**：vendored 的 [opencode](https://github.com/sst/opencode) v1.19.5 TUI（TypeScript/TSX + Solid，bun 运行）——界面、键位、主题沿用 vendored 源码。
+- **前端（TUI）**：依赖 [agent-tui](https://github.com/imind-lab/agent-tui)（opencode v1.19.5 的 fork 裁剪库，TypeScript/TSX + Solid，bun 运行，MIT）——以 **git submodule** 引入（`tui/agent-tui`，钉 tag `v0.1.0`），主仓根 `package.json` 用 bun workspace 引用其 6 个包。界面、键位、主题沿用库内源码。
 - **后端（agent）**：Rust（adk-rust 编排 + lauterbach-trace32-mcp），以直连 NDJSON 线协议把事件与 REST 应答喂给 TUI。
 
 两种交付形态共用同一套 agent 核心与安全策略：
@@ -23,8 +23,10 @@ cargo test                        # 单元 + 集成（stub 驱动，无需真实
 cargo install --git git@github.com:imind-lab/lauterbach-trace32-mcp.git
 # 或本地检出构建，把二进制路径写进 mcpServers.json 的 command
 
-# 前端（vendored TUI）
-cd tui/upstream && bun install && bun src/index.ts --version
+# 前端（agent-tui：git submodule + bun workspace）
+git submodule update --init        # 拉取 tui/agent-tui（tag v0.1.0，仅新检出需要）
+bun install                        # 根 workspace 安装（含 agent-tui 6 包）
+cd tui/agent-tui/packages/opencode && bun src/index.ts --version
 
 # 端到端：启动器拉起 TUI → spawn Rust 后端
 trace32-agent --profile readonly --servers mcpServers.json
@@ -69,14 +71,15 @@ src/
   mcp/                 # mcpServers.json 解析、connector、工具分类
   safety/              # profile、ToolPolicy、regions、approval、audit
   config/              # CLI 参数 + env + 配置文件解析
-tui/upstream/          # vendored opencode TUI（尽量不改）
+tui/agent-tui/       # agent-tui 前端库（git submodule @ tag v0.1.0；bun workspace member）
 ```
 
 ## 相关链接
 
+- agent-tui（前端 TUI 库，opencode v1.19.5 fork）：https://github.com/imind-lab/agent-tui
 - lauterbach-trace32-mcp：https://github.com/imind-lab/lauterbach-trace32-mcp
 - adk-rust：https://github.com/zavora-ai/adk-rust
 
 ## License
 
-Apache-2.0。前端 TUI 目录含 vendored 的 opencode 源码（MIT）。
+Apache-2.0。前端 TUI 依赖 agent-tui（MIT，opencode v1.19.5 的 fork），以 git submodule 引入（`tui/agent-tui`）。

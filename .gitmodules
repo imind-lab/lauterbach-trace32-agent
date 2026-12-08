@@ -1,0 +1,3 @@
+[submodule "tui/agent-tui"]
+	path = tui/agent-tui
+	url = https://github.com/imind-lab/agent-tui.git
