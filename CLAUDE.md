@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **前后端分离**（两个进程，靠一条 NDJSON 管道通信）：
 
-- **前端（TUI）**：依赖 **agent-tui**（opencode v1.19.5 的 fork 裁剪库；git submodule `tui/agent-tui` 钉 tag `v0.1.0`）——TypeScript/TSX + Solid JS 源码，由 **bun 1.4.4** 运行。界面元素、侧栏、对话框、主题、键位表沿用库内源码，见「前端：agent-tui」。
+- **前端（TUI）**：依赖 **agent-tui**（opencode v1.19.5 的 fork 裁剪库；git submodule `tui/agent-tui` 钉 tag `v0.1.1`）——TypeScript/TSX + Solid JS 源码，由 **bun 1.4.4** 运行。界面元素、侧栏、对话框、主题、键位表沿用库内源码，见「前端：agent-tui」。
 - **后端（agent）**：**Rust** 实现（adk-rust 编排 + lauterbach-trace32-mcp），以**直连 NDJSON 协议**把事件与 REST 应答喂给 TUI 进程，见「直连协议契约」。
 
 交付形态两种，共用同一套 agent 核心与安全策略：
@@ -22,7 +22,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 | 组成 | 选型 | 约束 |
 |---|---|---|
-| 前端 TUI | opencode TUI（agent-tui git 依赖：`tui/agent-tui` submodule @ tag `v0.1.0`，opencode v1.19.5 fork） | TS/TSX + Solid；`@opentui/core` / `@opentui/keymap` / `@opentui/solid` **0.4.5**（catalog 钉死）；bun **1.4.4** |
+| 前端 TUI | opencode TUI（agent-tui git 依赖：`tui/agent-tui` submodule @ tag `v0.1.1`，opencode v1.19.5 fork） | TS/TSX + Solid；`@opentui/core` / `@opentui/keymap` / `@opentui/solid` **0.4.5**（catalog 钉死）；bun **1.4.4** |
 | 后端语言 | Rust **edition 2024** | 工作区 `rust-version = "1.100"`（见下） |
 | Agent 框架 | [adk-rust](https://github.com/zavora-ai/adk-rust) 3.0（crates.io `adk-rust`） | 要求 1.95；用 `minimal` + 按需 feature |
 | MCP 工具 | [lauterbach-trace32-mcp](https://github.com/imind-lab/lauterbach-trace32-mcp)（Rust，51 个工具 + 2 个 MCP Resources） | 要求 1.100；`publish = false`，未上 crates.io |
@@ -36,7 +36,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 **目标**：界面元素、侧栏分区、对话框族、主题、键位表沿用 agent-tui 库内源码（opencode v1.19.5 行为保持的原样继承），**尽量不改**，只保留一个适配点（见下）。
 
 - 库内包：`tui/agent-tui/packages/{tui,opencode,core,plugin,sdk/js,ui}`（agent-tui 已裁到 6 包）。主仓根 `package.json` 的 `workspaces.packages` **显式列出这 6 包**并把 `workspaces.catalog` 拷到主仓根——bun 对跨依赖的 `workspace:*` / `catalog:` 协议不解析（`github:` git 依赖与 `file:` 本地依赖实测均失败），**消费必须走 workspace member**。
-- `tui/agent-tui` 是 **git submodule**（pin tag `v0.1.0`）：新检出先 `git submodule update --init`，再在仓库根 `bun install`。升级 agent-tui：`cd tui/agent-tui && git fetch && git checkout <新 tag>`，核对主仓根 catalog 与 agent-tui 根一致后提交 submodule 指针。
+- `tui/agent-tui` 是 **git submodule**（pin tag `v0.1.1`）：新检出先 `git submodule update --init`，再在仓库根 `bun install`。升级 agent-tui：`cd tui/agent-tui && git fetch && git checkout <新 tag>`，核对主仓根 catalog 与 agent-tui 根一致后提交 submodule 指针。
 - `tui/agent-tui/bunfig.toml` 里配好了 Solid JSX 插件，bun 直接把 TSX 跑起来（**不需要**先编译成 JS/`.exe`）。
 
 **适配点**：`packages/opencode/src/cli/tui/direct.ts` 的 `createDirectTransport()` 里 spawn **Rust 后端可执行文件**（`spawn(T32_BACKEND_BIN ?? "trace32-agent", ["--direct"], { cwd, stdio: ["pipe","pipe","pipe"] })`，stderr→`TRACE32_LOG_DIR/direct.log`、`windowsHide`）。除这行 spawn 外，`direct.ts` 的其余逻辑（hello 超时、rest 关联表、内存 fetch、事件缓冲）不动——NDJSON 线协议由后端保持字节兼容。
@@ -123,7 +123,7 @@ src/
   mcp/                 # mcpServers.json / config.json 解析、connector、工具分类
   safety/              # profile、ToolPolicy、regions、approval、audit
   config/              # CLI 参数 + env + 配置文件的解析与优先级
-tui/agent-tui/       # agent-tui 前端库（git submodule @ tag v0.1.0，bun workspace member）——尽量不改
+tui/agent-tui/       # agent-tui 前端库（git submodule @ tag v0.1.1，bun workspace member）——尽量不改
   packages/tui/src/    # 界面源码：routes / feature-plugins/sidebar / ui(dialog*) / config/keybind.ts / theme
   packages/opencode/src/cli/tui/direct.ts  # 直连运输层（仅适配 spawn 那一行）
 ```
@@ -196,7 +196,7 @@ cargo fmt --check
 cargo deny check licenses        # 依赖许可门禁（需安装 cargo-deny）
 
 # 前端（agent-tui，bun 1.4.4）
-git submodule update --init                     # 拉取 tui/agent-tui（tag v0.1.0，仅新检出需要）
+git submodule update --init                     # 拉取 tui/agent-tui（tag v0.1.1，仅新检出需要）
 bun install                                     # 根 workspace 安装依赖（含 agent-tui 6 包）
 cd tui/agent-tui/packages/opencode && bun src/index.ts --version   # 冒烟：跑得起来
 bun src/index.ts attach http://t32.direct       # TUI 本体（工作目录 tui/agent-tui/packages/opencode）

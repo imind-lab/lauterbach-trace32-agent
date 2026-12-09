@@ -95,11 +95,11 @@ v1 事件翻译语义：
 
 ### FR-9 进程入口与启动器（bin）
 - FR-9.1 `trace32-agent --direct`：以直连后端模式运行（供 TUI spawn）。
-- FR-9.2 `trace32-agent`（默认）：启动器——设置环境变量（`T32_DIRECT_BACKEND=1`、`T32_BACKEND_BIN`、`T32_DIRECT_CWD`、`TRACE32_LOG_DIR`），`exec` `bun src/index.ts attach http://t32.direct`（工作目录 `tui/agent-tui/packages/opencode`，agent-tui 以 git submodule 引入、pin tag `v0.1.0`）。前置检查失败打印指引、退出码 2。
+- FR-9.2 `trace32-agent`（默认）：启动器——设置环境变量（`T32_DIRECT_BACKEND=1`、`T32_BACKEND_BIN`、`T32_DIRECT_CWD`、`TRACE32_LOG_DIR`），`exec` `bun src/index.ts attach http://t32.direct`（工作目录 `tui/agent-tui/packages/opencode`，agent-tui 以 git submodule 引入、pin tag `v0.1.1`）。前置检查失败打印指引、退出码 2。
 - FR-9.3 `trace32-cli`：M1 仅为占位可执行（`--version`、`--one "<text>"` 打印占位响应并退出 0），供 CI 冒烟。
 
 ### FR-10 前端 TUI（agent-tui git 依赖，原 vendored 树已迁移）
-- FR-10.1 前端 TUI 以 **git 依赖**引入 agent-tui（`tui/agent-tui` submodule、pin tag `v0.1.0`，opencode v1.19.5 fork 裁剪库），保留构建必需包（`packages/tui`、`packages/opencode`、`packages/core`、`packages/plugin`、`packages/sdk/js`、`packages/ui`），裁掉非构建目标（`app/console/web/docs/desktop/storybook/...`）。主仓根 `package.json` 以 bun workspace 引用这 6 包。
+- FR-10.1 前端 TUI 以 **git 依赖**引入 agent-tui（`tui/agent-tui` submodule、pin tag `v0.1.1`，opencode v1.19.5 fork 裁剪库），保留构建必需包（`packages/tui`、`packages/opencode`、`packages/core`、`packages/plugin`、`packages/sdk/js`、`packages/ui`），裁掉非构建目标（`app/console/web/docs/desktop/storybook/...`）。主仓根 `package.json` 以 bun workspace 引用这 6 包。
 - FR-10.2 **唯一适配点**：`packages/opencode/src/cli/tui/direct.ts` 的 `spawn(...)` 行改为 spawn 本仓 Rust 后端二进制（`process.env.T32_BACKEND_BIN ?? "trace32-agent"`，参数 `["--direct"]`）；`direct.ts` 其余逻辑逐字不动。
 - FR-10.3 **首页 placeholder 改调试场景文案**（由 agent-tui 仓维护 `packages/tui/src/routes/home.tsx`）：normal 三项改为调试语义，shell 三项保留。
 - FR-10.4 品牌：agent-tui `brand.ts` 已中性化（默认名 AgentTUI）；M1 不改品牌（留后续）。
