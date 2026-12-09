@@ -47,7 +47,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - 开发/常规：`git submodule update --init`（仅新检出需要）+ 仓库根 `bun install`，再由启动器执行 `bun src/index.ts attach http://t32.direct`（工作目录 `tui/agent-tui/packages/opencode`）。`http://t32.direct` 是 TUI 进程内的**虚拟地址**，所有请求被 `direct.ts` 的内存 fetch 拦截，不真发网络。
 - ~~可选单文件二进制~~：**已废弃**（2026-12-08 随 agent-tui 迁移废除；`tui/build.sh` / `T32_TUI_BIN` 本仓从未实现，仅文档化废弃处理，不再提供）。
-- 品牌：vendored 的 `brand.ts`（`BRAND_NAME`/`BRAND_VERSION`/`BRAND_LABEL`）为编译期常量；若要自有品牌须自行构建，别在各组件里散改文案。
+- 品牌：agent-tui 的 `brand.ts`（`BRAND_NAME`/`BRAND_VERSION`/`BRAND_LABEL`）为编译期常量；若要自有品牌须自行构建，别在各组件里散改文案。
 
 默认键位、33 个主题 JSON、侧栏 42 列宽度、对话框栈、`prompt.max_width`（默认 75，`auto` = max(75, 70% 终端宽)）、会话标题取首行 30 字等细节**随 agent-tui 源码一起，不再手抄**。需要核对默认值时的唯一事实来源是 agent-tui 的 `tui/agent-tui/packages/tui/src/config/keybind.ts`（leader 默认 `ctrl+x`，超时 2000 ms）与 `config/index.tsx`（`LeaderTimeoutDefault = 2000`）——**不要**在别处另建一份键位表。
 

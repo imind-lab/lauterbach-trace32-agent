@@ -3,7 +3,7 @@
 //! `--direct` runs the NDJSON direct backend (spawned by the TUI). The default
 //! mode is the launcher: it verifies prerequisites, injects the direct-backend
 //! environment, then spawns `bun src/index.ts attach http://t32.direct` inside
-//! the agent-tui frontend (`tui/agent-tui`, git submodule pinned to tag v0.1.0)
+//! the agent-tui frontend (`tui/agent-tui`, git submodule pinned to tag v0.1.1)
 //! and waits for it.
 
 use std::path::Path;
@@ -27,7 +27,7 @@ fn main() {
 fn guidance(opencode_dir: &Path) -> String {
     format!(
         "无法启动 TUI：缺前端依赖（{}）。\n\
-         1) 若 tui/agent-tui 不存在：先 `git submodule update --init` 拉取 agent-tui（tag v0.1.0）；\n\
+         1) 若 tui/agent-tui 不存在：先 `git submodule update --init` 拉取 agent-tui（tag v0.1.1）；\n\
          2) 在仓库根目录执行 `bun install`（需要 bun，见 https://bun.sh）；\n\
          3) 安装后重新运行 `trace32-agent`。",
         opencode_dir.display()
