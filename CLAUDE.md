@@ -36,7 +36,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 **目标**：界面元素、侧栏分区、对话框族、主题、键位表沿用 agent-tui 库内源码（opencode v1.19.5 行为保持的原样继承），**尽量不改**，只保留一个适配点（见下）。
 
 - 库内包：`tui/agent-tui/packages/{tui,opencode,core,plugin,sdk/js,ui}`（agent-tui 已裁到 6 包）。主仓根 `package.json` 的 `workspaces.packages` **显式列出这 6 包**并把 `workspaces.catalog` 拷到主仓根——bun 对跨依赖的 `workspace:*` / `catalog:` 协议不解析（`github:` git 依赖与 `file:` 本地依赖实测均失败），**消费必须走 workspace member**。
-- `tui/agent-tui` 是 **git submodule**（pin tag `v0.1.1`）：新检出先 `git submodule update --init`，再在仓库根 `bun install`。升级 agent-tui：`cd tui/agent-tui && git fetch && git checkout <新 tag>`，核对主仓根 catalog 与 agent-tui 根一致后提交 submodule 指针。
+- `tui/agent-tui` 是 **git submodule**（pin tag `v0.1.1`）：新检出先 `git submodule update --init`，再在仓库根 `bun install`。升级 agent-tui：`cd tui/agent-tui && git fetch && git checkout <新 tag>`，核对主仓根 catalog 与 agent-tui 根一致后提交 submodule 指针。**注意主仓根不会拷贝 agent-tui 的 `patchedDependencies`**（本仓不复制 5 个 patch；若新 tag 的修复依赖某 patch，需同步拷贝该 patch 条目）。
 - `tui/agent-tui/bunfig.toml` 里配好了 Solid JSX 插件，bun 直接把 TSX 跑起来（**不需要**先编译成 JS/`.exe`）。
 
 **适配点**：`packages/opencode/src/cli/tui/direct.ts` 的 `createDirectTransport()` 里 spawn **Rust 后端可执行文件**（`spawn(T32_BACKEND_BIN ?? "trace32-agent", ["--direct"], { cwd, stdio: ["pipe","pipe","pipe"] })`，stderr→`TRACE32_LOG_DIR/direct.log`、`windowsHide`）。除这行 spawn 外，`direct.ts` 的其余逻辑（hello 超时、rest 关联表、内存 fetch、事件缓冲）不动——NDJSON 线协议由后端保持字节兼容。
