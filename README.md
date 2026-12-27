@@ -4,7 +4,7 @@
 
 **前后端分离**（两个进程靠一条 NDJSON 管道通信）：
 
-- **前端（TUI）**：依赖 [agent-tui](https://github.com/imind-lab/agent-tui)（opencode v1.19.5 的 fork 裁剪库，TypeScript/TSX + Solid，bun 运行，MIT）——以 **git submodule** 引入（`tui/agent-tui`，钉 tag `v0.1.1`），主仓根 `package.json` 用 bun workspace 引用其 6 个包。界面、键位、主题沿用库内源码。
+- **前端（TUI）**：依赖 [agent-tui](https://github.com/imind-lab/agent-tui)（opencode v1.19.5 的 fork 裁剪库，TypeScript/TSX + Solid，bun 运行，MIT）——以 **git submodule** 引入（`tui/agent-tui`，钉 tag `v0.1.2`），主仓根 `package.json` 用 bun workspace 引用其 6 个包。界面、键位、主题沿用库内源码。
 - **后端（agent）**：Rust（adk-rust 编排 + lauterbach-trace32-mcp），以直连 NDJSON 线协议把事件与 REST 应答喂给 TUI。
 
 两种交付形态共用同一套 agent 核心与安全策略：
@@ -24,7 +24,7 @@ cargo install --git git@github.com:imind-lab/lauterbach-trace32-mcp.git
 # 或本地检出构建，把二进制路径写进 mcpServers.json 的 command
 
 # 前端（agent-tui：git submodule + bun workspace）
-git submodule update --init        # 拉取 tui/agent-tui（tag v0.1.1，仅新检出需要）
+git submodule update --init        # 拉取 tui/agent-tui（tag v0.1.2，仅新检出需要）
 bun install                        # 根 workspace 安装（含 agent-tui 6 包）
 cd tui/agent-tui/packages/opencode && bun src/index.ts --version
 
@@ -95,7 +95,7 @@ src/
   safety/              # profile、ToolPolicy、regions、approval、audit
   config/              # CLI 参数 + env + 配置文件解析与优先级
   config_json.rs       # ~/.trace32-agent/config.json 读写/模型解析/MCP 转换
-tui/agent-tui/       # agent-tui 前端库（git submodule @ tag v0.1.1；bun workspace member）
+tui/agent-tui/       # agent-tui 前端库（git submodule @ tag v0.1.2；bun workspace member）
 ```
 
 ## 相关链接

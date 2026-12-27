@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **前后端分离**（两个进程，靠一条 NDJSON 管道通信）：
 
-- **前端（TUI）**：依赖 **agent-tui**（opencode v1.19.5 的 fork 裁剪库；git submodule `tui/agent-tui` 钉 tag `v0.1.1`）——TypeScript/TSX + Solid JS 源码，由 **bun 1.4.4** 运行。界面元素、侧栏、对话框、主题、键位表沿用库内源码，见「前端：agent-tui」。
+- **前端（TUI）**：依赖 **agent-tui**（opencode v1.19.5 的 fork 裁剪库；git submodule `tui/agent-tui` 钉 tag `v0.1.2`）——TypeScript/TSX + Solid JS 源码，由 **bun 1.4.4** 运行。界面元素、侧栏、对话框、主题、键位表沿用库内源码，见「前端：agent-tui」。
 - **后端（agent）**：**Rust** 实现（adk-rust 编排 + lauterbach-trace32-mcp），以**直连 NDJSON 协议**把事件与 REST 应答喂给 TUI 进程，见「直连协议契约」。
 
 交付形态两种，共用同一套 agent 核心与安全策略：
@@ -22,7 +22,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 | 组成 | 选型 | 约束 |
 |---|---|---|
-| 前端 TUI | opencode TUI（agent-tui git 依赖：`tui/agent-tui` submodule @ tag `v0.1.1`，opencode v1.19.5 fork） | TS/TSX + Solid；`@opentui/core` / `@opentui/keymap` / `@opentui/solid` **0.4.5**（catalog 钉死）；bun **1.4.4** |
+| 前端 TUI | opencode TUI（agent-tui git 依赖：`tui/agent-tui` submodule @ tag `v0.1.2`，opencode v1.19.5 fork） | TS/TSX + Solid；`@opentui/core` / `@opentui/keymap` / `@opentui/solid` **0.4.5**（catalog 钉死）；bun **1.4.4** |
 | 后端语言 | Rust **edition 2024** | 工作区 `rust-version = "1.100"`（见下） |
 | Agent 框架 | [adk-rust](https://github.com/zavora-ai/adk-rust) 3.0（crates.io `adk-rust`） | 要求 1.95；用 `minimal` + 按需 feature |
 | MCP 工具 | [lauterbach-trace32-mcp](https://github.com/imind-lab/lauterbach-trace32-mcp)（Rust，51 个工具 + 2 个 MCP Resources） | 要求 1.100；`publish = false`，未上 crates.io |
@@ -36,7 +36,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 **目标**：界面元素、侧栏分区、对话框族、主题、键位表沿用 agent-tui 库内源码（opencode v1.19.5 行为保持的原样继承），**尽量不改**，只保留一个适配点（见下）。
 
 - 库内包：`tui/agent-tui/packages/{tui,opencode,core,plugin,sdk/js,ui}`（agent-tui 已裁到 6 包）。主仓根 `package.json` 的 `workspaces.packages` **显式列出这 6 包**并把 `workspaces.catalog` 拷到主仓根——bun 对跨依赖的 `workspace:*` / `catalog:` 协议不解析（`github:` git 依赖与 `file:` 本地依赖实测均失败），**消费必须走 workspace member**。
-- `tui/agent-tui` 是 **git submodule**（pin tag `v0.1.1`）：新检出先 `git submodule update --init`，再在仓库根 `bun install`。升级 agent-tui：`cd tui/agent-tui && git fetch && git checkout <新 tag>`，核对主仓根 catalog 与 agent-tui 根一致后提交 submodule 指针。**注意主仓根不会拷贝 agent-tui 的 `patchedDependencies`**（本仓不复制 5 个 patch；若新 tag 的修复依赖某 patch，需同步拷贝该 patch 条目）。
+- `tui/agent-tui` 是 **git submodule**（pin tag `v0.1.2`）：新检出先 `git submodule update --init`，再在仓库根 `bun install`。升级 agent-tui：`cd tui/agent-tui && git fetch && git checkout <新 tag>`，核对主仓根 catalog 与 agent-tui 根一致后提交 submodule 指针。**注意主仓根不会拷贝 agent-tui 的 `patchedDependencies`**（本仓不复制 5 个 patch；若新 tag 的修复依赖某 patch，需同步拷贝该 patch 条目）。
 - `tui/agent-tui/bunfig.toml` 里配好了 Solid JSX 插件，bun 直接把 TSX 跑起来（**不需要**先编译成 JS/`.exe`）。
 
 **适配点**：`packages/opencode/src/cli/tui/direct.ts` 的 `createDirectTransport()` 里 spawn **Rust 后端可执行文件**（`spawn(T32_BACKEND_BIN ?? "trace32-agent", ["--direct"], { cwd, stdio: ["pipe","pipe","pipe"] })`，stderr→`TRACE32_LOG_DIR/direct.log`、`windowsHide`）。除这行 spawn 外，`direct.ts` 的其余逻辑（hello 超时、rest 关联表、内存 fetch、事件缓冲）不动——NDJSON 线协议由后端保持字节兼容。
@@ -47,7 +47,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - 开发/常规：`git submodule update --init`（仅新检出需要）+ 仓库根 `bun install`，再由启动器执行 `bun src/index.ts attach http://t32.direct`（工作目录 `tui/agent-tui/packages/opencode`）。`http://t32.direct` 是 TUI 进程内的**虚拟地址**，所有请求被 `direct.ts` 的内存 fetch 拦截，不真发网络。
 - ~~可选单文件二进制~~：**已废弃**（2026-12-08 随 agent-tui 迁移废除；`tui/build.sh` / `T32_TUI_BIN` 本仓从未实现，仅文档化废弃处理，不再提供）。
-- 品牌：agent-tui 的 `brand.ts`（`BRAND_NAME`/`BRAND_VERSION`/`BRAND_LABEL`）为编译期常量；若要自有品牌须自行构建，别在各组件里散改文案。
+- 品牌：当前品牌为 `ImindDebugger 0.1.0`（2026-12-27 按要求从默认中性名改为自有品牌）。改动面位于 agent-tui 仓（升级手册同步记录）：`packages/tui/src/logo.ts`（首页方块字 wordmark：左 `Imind` / 右 `Debugger`）、`packages/tui/src/brand.ts`（`BRAND_NAME`/`BRAND_VERSION`/`BRAND_LABEL`）、`packages/opencode/src/cli/ui.ts`（CLI 品牌常量同步）及测试 `packages/tui/test/brand.test.ts`、`packages/opencode/src/index.test.ts`。`brand.ts` 仍是 TUI 侧品牌唯一来源（`BRAND_NAME`/`BRAND_VERSION`/`BRAND_LABEL` 为编译期常量），别在各组件里散改文案。
 
 默认键位、33 个主题 JSON、侧栏 42 列宽度、对话框栈、`prompt.max_width`（默认 75，`auto` = max(75, 70% 终端宽)）、会话标题取首行 30 字等细节**随 agent-tui 源码一起，不再手抄**。需要核对默认值时的唯一事实来源是 agent-tui 的 `tui/agent-tui/packages/tui/src/config/keybind.ts`（leader 默认 `ctrl+x`，超时 2000 ms）与 `config/index.tsx`（`LeaderTimeoutDefault = 2000`）——**不要**在别处另建一份键位表。
 
@@ -124,7 +124,7 @@ src/
   safety/              # profile、ToolPolicy、regions、approval、audit
   config/              # CLI 参数 + env + 配置文件解析与优先级
   config_json.rs       # ~/.trace32-agent/config.json 读写/模型解析/MCP 转换（原子写盘）
-tui/agent-tui/       # agent-tui 前端库（git submodule @ tag v0.1.1，bun workspace member）——尽量不改
+tui/agent-tui/       # agent-tui 前端库（git submodule @ tag v0.1.2，bun workspace member）——尽量不改
   packages/tui/src/    # 界面源码：routes / feature-plugins/sidebar / ui(dialog*) / config/keybind.ts / theme
   packages/opencode/src/cli/tui/direct.ts  # 直连运输层（仅适配 spawn 那一行）
 ```
@@ -204,7 +204,7 @@ cargo fmt --check
 cargo deny check licenses        # 依赖许可门禁（需安装 cargo-deny）
 
 # 前端（agent-tui，bun 1.4.4）
-git submodule update --init                     # 拉取 tui/agent-tui（tag v0.1.1，仅新检出需要）
+git submodule update --init                     # 拉取 tui/agent-tui（tag v0.1.2，仅新检出需要）
 bun install                                     # 根 workspace 安装依赖（含 agent-tui 6 包）
 cd tui/agent-tui/packages/opencode && bun src/index.ts --version   # 冒烟：跑得起来
 bun src/index.ts attach http://t32.direct       # TUI 本体（工作目录 tui/agent-tui/packages/opencode）
