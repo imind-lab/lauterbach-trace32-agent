@@ -2884,6 +2884,7 @@ dependencies = [
  "adk-rust",
  "axum",
  "libc",
+ "reqwest",
  "rmcp",
  "serde",
  "serde_json",

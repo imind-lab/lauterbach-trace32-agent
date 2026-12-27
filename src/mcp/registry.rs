@@ -41,6 +41,7 @@ pub async fn connect_servers(
                 let cmd = &server.command;
                 let mut command = tokio::process::Command::new(&cmd[0]);
                 command.args(&cmd[1..]);
+                command.envs(&server.env);
                 let transport = TokioChildProcess::new(command)
                     .map_err(|e| format!("server {}: 拉起子进程失败: {e}", server.name))?;
                 let client = AdkClientHandler::new(Arc::new(AutoDeclineElicitationHandler))

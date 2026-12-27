@@ -4,7 +4,7 @@
 //! 1. real environment variable (`get_env`)
 //! 2. file pointed to by `TRACE32_ENV_FILE`
 //! 3. `<cwd>/.env`
-//! 4. `<home>/.trace32-agent/config.json`
+//! 4. `<home>/.trace32-agent/config.json`（模型/provider 段优先，兼容旧扁平键）
 //! 5. `<home>/.trace32-agent/.env`
 
 use std::collections::BTreeMap;
@@ -13,6 +13,7 @@ use std::str::FromStr;
 
 use serde_json::Value;
 
+use crate::config_json::{self, ModelSettings};
 use crate::safety::SafetyProfile;
 use crate::safety::regions::{ProtectedRegions, RegionConfigEntry};
 
@@ -30,7 +31,11 @@ pub struct Config {
     pub model_provider: String,
     pub openai_base_url: String,
     pub openai_api_key: String,
+    pub provider_display_name: Option<String>,
+    pub model_display_name: Option<String>,
     pub servers: PathBuf,
+    pub cwd: PathBuf,
+    pub home: PathBuf,
 }
 
 impl Config {
@@ -83,10 +88,44 @@ struct Resolver<'a> {
     env_file: BTreeMap<String, String>,
     cwd_env: BTreeMap<String, String>,
     home_config: BTreeMap<String, Value>,
+    model_settings: ModelSettings,
     home_env: BTreeMap<String, String>,
 }
 
 impl<'a> Resolver<'a> {
+    fn config_model_value(&self, env_key: &str) -> Option<Src> {
+        let ms = &self.model_settings;
+        match env_key {
+            "TRACE32_MODEL" => ms
+                .model
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|s| Src::Str(s.to_string()))
+                .or_else(|| self.home_config.get("model").cloned().map(Src::Json)),
+            "TRACE32_MODEL_PROVIDER" => ms.provider_id.clone().map(Src::Str).or_else(|| {
+                self.home_config
+                    .get("model_provider")
+                    .cloned()
+                    .map(Src::Json)
+            }),
+            "TRACE32_OPENAI_BASE_URL" => ms.base_url.clone().map(Src::Str).or_else(|| {
+                self.home_config
+                    .get("openai_base_url")
+                    .cloned()
+                    .map(Src::Json)
+            }),
+            "TRACE32_OPENAI_API_KEY" => ms.api_key.clone().map(Src::Str).or_else(|| {
+                self.home_config
+                    .get("openai_api_key")
+                    .cloned()
+                    .map(Src::Json)
+            }),
+            "TRACE32_PROVIDER_NAME" => ms.provider_display_name.clone().map(Src::Str),
+            "TRACE32_MODEL_NAME" => ms.model_display_name.clone().map(Src::Str),
+            _ => None,
+        }
+    }
+
     fn resolve(&self, env_key: &str) -> Option<Src> {
         if let Some(v) = (self.get_env)(env_key) {
             return Some(Src::Str(v));
@@ -96,6 +135,9 @@ impl<'a> Resolver<'a> {
         }
         if let Some(v) = self.cwd_env.get(env_key) {
             return Some(Src::Str(v.clone()));
+        }
+        if let Some(v) = self.config_model_value(env_key) {
+            return Some(v);
         }
         if let Some(ck) = config_key(env_key)
             && let Some(v) = self.home_config.get(ck)
@@ -168,13 +210,9 @@ pub fn load(
     cwd: &Path,
     home: &Path,
 ) -> Result<Config, String> {
-    let home_config_path = home.join(".trace32-agent").join("config.json");
-    let home_config: BTreeMap<String, Value> = std::fs::read_to_string(&home_config_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .map(|o| o.into_iter().collect())
-        .unwrap_or_default();
+    let cfg_map = config_json::load_config_json(home);
+    let model_settings = config_json::model_settings_from_config(&cfg_map);
+    let home_config: BTreeMap<String, Value> = cfg_map.into_iter().collect();
 
     let env_file_map = match get_env("TRACE32_ENV_FILE") {
         Some(p) if !p.is_empty() => parse_env_file(Path::new(&p)),
@@ -186,6 +224,7 @@ pub fn load(
         env_file: env_file_map,
         cwd_env: parse_env_file(&cwd.join(".env")),
         home_config,
+        model_settings,
         home_env: parse_env_file(&home.join(".trace32-agent").join(".env")),
     };
 
@@ -228,13 +267,19 @@ pub fn load(
     let model = resolver.string("TRACE32_MODEL").filter(|s| !s.is_empty());
     let model_provider = resolver
         .string("TRACE32_MODEL_PROVIDER")
-        .unwrap_or_else(|| "openai".into());
+        .unwrap_or_default();
     let openai_base_url = resolver
         .string("TRACE32_OPENAI_BASE_URL")
         .unwrap_or_else(|| "http://localhost:8000/v1".into());
     let openai_api_key = resolver
         .string("TRACE32_OPENAI_API_KEY")
         .unwrap_or_else(|| "local".into());
+    let provider_display_name = resolver
+        .string("TRACE32_PROVIDER_NAME")
+        .filter(|s| !s.is_empty());
+    let model_display_name = resolver
+        .string("TRACE32_MODEL_NAME")
+        .filter(|s| !s.is_empty());
     let servers = resolver
         .string("T32_SERVERS")
         .map(PathBuf::from)
@@ -253,7 +298,11 @@ pub fn load(
         model_provider,
         openai_base_url,
         openai_api_key,
+        provider_display_name,
+        model_display_name,
         servers,
+        cwd: cwd.to_path_buf(),
+        home: home.to_path_buf(),
     })
 }
 
@@ -327,10 +376,120 @@ mod tests {
         assert!(c.model_configured());
         let c2 = load(&|_| None, &tmp, &tmp).unwrap();
         assert!(!c2.model_configured());
-        assert_eq!(c2.model_provider, "openai"); // 缺省
+        assert_eq!(c2.model_provider, ""); // 缺省（不再硬编码 openai）
         assert_eq!(c2.openai_base_url, "http://localhost:8000/v1"); // 缺省
         assert_eq!(c2.openai_api_key, "local"); // 缺省
         assert_eq!(c2.servers, tmp.join("mcpServers.json")); // T32_SERVERS 缺省
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    fn fresh_tmp(name: &str) -> PathBuf {
+        let tmp = std::env::temp_dir().join(format!(
+            "cfg_{}_{}_{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        tmp
+    }
+
+    #[test]
+    fn config_json_model_provider_section_loads() {
+        let tmp = fresh_tmp("structured");
+        std::fs::create_dir_all(tmp.join(".trace32-agent")).unwrap();
+        std::fs::write(
+            tmp.join(".trace32-agent/config.json"),
+            r#"{
+              "model": "sglang/DeepSeek-V4#variant",
+              "providerName": "我的端点",
+              "provider": {
+                "sglang": {
+                  "name": "SGLang",
+                  "options": {"baseURL": "http://127.0.0.1:30000/v1", "apiKey": "sk-cfg"},
+                  "models": {"DeepSeek-V4": {"name": "DeepSeek V4"}}
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let c = load(&|_| None, &tmp, &tmp).unwrap();
+        assert_eq!(c.model.as_deref(), Some("DeepSeek-V4"));
+        assert_eq!(c.model_provider, "sglang");
+        assert_eq!(c.openai_base_url, "http://127.0.0.1:30000/v1");
+        assert_eq!(c.openai_api_key, "sk-cfg");
+        assert_eq!(c.provider_display_name.as_deref(), Some("我的端点"));
+        assert_eq!(c.model_display_name.as_deref(), Some("DeepSeek V4"));
+        assert!(c.model_configured());
+
+        // 真实环境变量优先于 config.json
+        let env = |k: &str| match k {
+            "TRACE32_MODEL" => Some("env-model".into()),
+            "TRACE32_OPENAI_BASE_URL" => Some("http://env/v1".into()),
+            "TRACE32_OPENAI_API_KEY" => Some("env-key".into()),
+            _ => None,
+        };
+        let c_env = load(&env, &tmp, &tmp).unwrap();
+        assert_eq!(c_env.model.as_deref(), Some("env-model"));
+        assert_eq!(
+            c_env.model_provider, "sglang",
+            "未设 env provider 时沿用 config"
+        );
+        assert_eq!(c_env.openai_base_url, "http://env/v1");
+        assert_eq!(c_env.openai_api_key, "env-key");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn config_json_bare_model_selects_sole_provider_and_legacy_flat_fallback() {
+        let tmp = fresh_tmp("bare");
+        std::fs::create_dir_all(tmp.join(".trace32-agent")).unwrap();
+        std::fs::write(
+            tmp.join(".trace32-agent/config.json"),
+            r#"{"model":"only-model","provider":{"solo":{"options":{"baseURL":"http://solo/v1"}}}}"#,
+        )
+        .unwrap();
+        let c = load(&|_| None, &tmp, &tmp).unwrap();
+        assert_eq!(c.model.as_deref(), Some("only-model"));
+        assert_eq!(c.model_provider, "solo");
+        assert_eq!(c.openai_base_url, "http://solo/v1");
+        assert_eq!(c.openai_api_key, "local");
+
+        // 旧扁平键回落
+        std::fs::write(
+            tmp.join(".trace32-agent/config.json"),
+            r#"{"model":"Qwen","model_provider":"openai","openai_base_url":"http://flat/v1","openai_api_key":"flat-key"}"#,
+        )
+        .unwrap();
+        let c2 = load(&|_| None, &tmp, &tmp).unwrap();
+        assert_eq!(c2.model.as_deref(), Some("Qwen"));
+        assert_eq!(c2.model_provider, "openai");
+        assert_eq!(c2.openai_base_url, "http://flat/v1");
+        assert_eq!(c2.openai_api_key, "flat-key");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn home_dotenv_lower_priority_than_config_json() {
+        let tmp = fresh_tmp("homeenv");
+        std::fs::create_dir_all(tmp.join(".trace32-agent")).unwrap();
+        std::fs::write(
+            tmp.join(".trace32-agent/config.json"),
+            r#"{"model":"cfg-model","openai_api_key":"cfg-key"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join(".trace32-agent/.env"),
+            "TRACE32_MODEL=homeenv-model\nTRACE32_OPENAI_API_KEY=homeenv-key\nT32_HOST=9.9.9.9\n",
+        )
+        .unwrap();
+        let c = load(&|_| None, &tmp, &tmp).unwrap();
+        assert_eq!(c.model.as_deref(), Some("cfg-model"));
+        assert_eq!(c.openai_api_key, "cfg-key");
+        assert_eq!(c.host, "9.9.9.9", "非模型键仍可来自 home .env");
         std::fs::remove_dir_all(&tmp).ok();
     }
 }

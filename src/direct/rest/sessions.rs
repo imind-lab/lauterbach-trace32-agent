@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
+use super::providers;
 use crate::direct::shape;
 use crate::direct::shape::{MODEL_ID, PROVIDER_ID};
 
@@ -110,6 +111,7 @@ pub fn session_create(core: &Core, body: &Value) -> (u16, Value) {
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_TITLE);
     let mut sess = shape::make_session(Some(&sid), Some(title));
+    sess["model"] = providers::default_model_pair_for(core);
     if let Some(agent) = body
         .get("agent")
         .or_else(|| body.get("agentID"))
@@ -152,10 +154,11 @@ pub fn session_status(core: &Core) -> (u16, Value) {
 /// `GET /session/<sid>` — the session (or a fresh shell if unknown).
 pub fn session_get(core: &Core, sid: &str) -> (u16, Value) {
     let sessions = core.sessions.lock().unwrap();
-    let sess = sessions
-        .get(sid)
-        .cloned()
-        .unwrap_or_else(|| shape::make_session(Some(sid), None));
+    let sess = sessions.get(sid).cloned().unwrap_or_else(|| {
+        let mut s = shape::make_session(Some(sid), None);
+        s["model"] = providers::default_model_pair_for(core);
+        s
+    });
     (200, sess)
 }
 
@@ -217,7 +220,28 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
     if text.is_empty() {
         return (400, json!({ "error": "empty prompt" }));
     }
-    if !core.settings.model_configured() {
+    let model_override = normalize_model(body.get("model"));
+    if let Some(model) = &model_override {
+        providers::persist_default_if_unconfigured(core, model);
+        let updated_info = {
+            let mut sessions = core.sessions.lock().unwrap();
+            let sess = sessions.entry(sid.to_string()).or_insert_with(|| {
+                let mut s = shape::make_session(Some(sid), None);
+                s["model"] = providers::default_model_pair_for(core);
+                s
+            });
+            let changed = sess.get("model") != Some(model);
+            if changed {
+                sess["model"] = model.clone();
+                sess["time"]["updated"] = json!(now_ms());
+            }
+            changed.then(|| sess.clone())
+        };
+        if let Some(info) = updated_info {
+            core.publish("session.updated", json!({ "sessionID": sid, "info": info }));
+        }
+    }
+    if !core.settings().model_configured() {
         // 未配置模型：不落 user/assistant 消息、不建 agent —— 弹 /connect
         // 引导后直接 idle（不挂起）。
         core.publish(
@@ -233,9 +257,11 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
     }
     {
         let mut sessions = core.sessions.lock().unwrap();
-        sessions
-            .entry(sid.to_string())
-            .or_insert_with(|| shape::make_session(Some(sid), None));
+        sessions.entry(sid.to_string()).or_insert_with(|| {
+            let mut s = shape::make_session(Some(sid), None);
+            s["model"] = providers::default_model_pair_for(core);
+            s
+        });
     }
 
     let user_id = shape::new_id("msg");
@@ -246,8 +272,8 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
         "role": "user",
         "time": { "created": now, "completed": now },
     });
-    if let Some(model) = normalize_model(body.get("model")) {
-        user_raw["model"] = model;
+    if let Some(model) = &model_override {
+        user_raw["model"] = model.clone();
     }
     let user_info = shape::v1_message_info(&user_raw);
     let part = json!({
@@ -308,6 +334,31 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
         text,
     ));
     (200, user_info)
+}
+
+/// `POST /session/<sid>/model` — 切换会话模型；真实 provider 且未配默认时
+/// 固化全局默认；已有会话即时更新并发布 `session.updated`。
+pub fn session_switch_model(core: &Core, sid: &str, body: &Value) -> (u16, Value) {
+    let model = normalize_model(body.get("model"))
+        .unwrap_or_else(|| json!({ "providerID": PROVIDER_ID, "modelID": MODEL_ID }));
+    providers::persist_default_if_unconfigured(core, &model);
+    let existing = {
+        let mut sessions = core.sessions.lock().unwrap();
+        sessions.get_mut(sid).map(|sess| {
+            sess["model"] = model.clone();
+            sess["time"]["updated"] = json!(now_ms());
+            sess.clone()
+        })
+    };
+    if let Some(sess) = existing {
+        core.publish(
+            "session.updated",
+            json!({ "sessionID": sid, "info": sess.clone() }),
+        );
+        (200, sess)
+    } else {
+        (200, json!({ "id": sid, "model": model }))
+    }
 }
 
 /// `POST /session/<sid>/abort` — cancel the in-flight turn (opencode abort

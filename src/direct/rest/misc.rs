@@ -33,13 +33,16 @@ pub fn project_current() -> (u16, Value) {
     )
 }
 
-/// `GET /config` — config shell (IF-4).
-pub fn config_root() -> (u16, Value) {
+/// `GET /config` — config shell (IF-4)，`model` 跟随 config.json 默认引用。
+pub fn config_root(core: &super::Core) -> (u16, Value) {
+    let settings = core.settings();
+    let cfg = crate::config_json::load_config_json(&settings.home);
+    let model = super::providers::default_model_ref_with(&cfg, &settings);
     (
         200,
         json!({
             "theme": "opencode",
-            "model": concat!("t32/", "trace32"),
+            "model": model,
             "agent": { AGENT_ID: { "mode": "primary" } },
             "keybinds": {},
             "mcp": {},

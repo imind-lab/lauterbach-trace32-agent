@@ -12,6 +12,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "io-std", "io-util", "sync", "time", "macros", "process"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

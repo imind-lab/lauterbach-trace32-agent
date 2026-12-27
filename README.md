@@ -50,13 +50,36 @@ TRACE32_E2E_REALHW=1 cargo test --test e2e_realhw -- --ignored --nocapture
 
 ## 配置
 
-优先级：环境变量 > `TRACE32_ENV_FILE` > `./.env` > `~/.trace32-agent/config.json`。常用变量：
+用户级统一配置文件是 `~/.trace32-agent/config.json`（opencode 风格，示例见 [`config.example.json`](config.example.json)）。
+后端与 TUI 读写同一份文件：
+
+- **模型/provider**：顶层 `model`（`"<provider_id>/<model_id>"`）、可选 `providerName`，以及
+  `provider.<id>.options.{baseURL,apiKey}` 与 `provider.<id>.models.<mid>`（显示名与采样/思考默认键）。
+  TUI 的 `/connect` 保存 API key/baseURL、`/models` 弹窗 Add model、自动发现 `{baseURL}/models`
+  都会合并落盘到该文件；会话切换真实模型时也会把默认模型更新到这里。写入为原子替换，保留未知键。
+- **MCP**：`mcp.<server>` 支持 `type: "local"`（`command` 数组 + 可选 `environment`）或
+  `type: "remote"`（`url` + `headers`），`disabled: true` / `enabled: false` 可禁用。
+
+解析优先级（高 → 低）：真实环境变量 > `TRACE32_ENV_FILE` > `./.env` >
+`~/.trace32-agent/config.json` > `~/.trace32-agent/.env`。模型相关配置只采用选中 provider 的
+`options`；旧扁平键（`model`、`model_provider`、`openai_base_url`、`openai_api_key`）仍兼容回落。
+
+MCP 配置回退链：`T32_SERVERS`（默认 `<cwd>/mcpServers.json`）存在则直接解析；默认文件名不存在时依次
+回退 `config.json` 的 `mcp` 段（存在即使用，空对象也停止回退）→ `~/.trace32-agent/mcpServers.json`。
+`mcpServers.json` 同时支持 `{"mcpServers": {...}}` 包装与条目 `env`/`headers`。stdio server 的显式
+`environment`/`env` 会注入子进程；`T32_HOST` / `T32_PORT` / `T32SYS` / `T32_SYS`（及可选 `T32_HINTS`）
+作为缺省注入，不覆盖显式值。
+
+常用变量：
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `TRACE32_PROFILE` | `readonly` | `readonly` / `control` / `full` |
 | `TRACE32_MODEL` | — | 模型 id（未配置时 UI 显示「未配置模型」引导） |
+| `TRACE32_MODEL_PROVIDER` | — | `provider/model` 的 provider 段 id |
+| `TRACE32_MODEL_NAME` / `TRACE32_PROVIDER_NAME` | — | 模型 / provider 显示名覆盖 |
 | `TRACE32_OPENAI_BASE_URL` | `http://localhost:8000/v1` | OpenAI 兼容端点（vLLM/sglang/Ollama/LM Studio） |
+| `TRACE32_OPENAI_API_KEY` | `local` | 端点 key |
 | `TRACE32_REGIONS` | 内置 STM32-like 表 | 受保护区覆盖 |
 | `T32_HOST` / `T32_PORT` | `localhost` / `20000` | 传给 broker 的连接参数 |
 
@@ -70,7 +93,8 @@ src/
   agent/               # adk 装配：LlmAgent/Runner、prompt、事件翻译
   mcp/                 # mcpServers.json 解析、connector、工具分类
   safety/              # profile、ToolPolicy、regions、approval、audit
-  config/              # CLI 参数 + env + 配置文件解析
+  config/              # CLI 参数 + env + 配置文件解析与优先级
+  config_json.rs       # ~/.trace32-agent/config.json 读写/模型解析/MCP 转换
 tui/agent-tui/       # agent-tui 前端库（git submodule @ tag v0.1.1；bun workspace member）
 ```
 

@@ -24,9 +24,16 @@ use crate::safety::policy::TierPolicy;
 pub struct AgentRuntime {
     pub runner: Runner,
     pub toolsets: Vec<McpToolset<AdkClientHandler>>,
+    /// 有效模型指纹（model/baseURL/apiKey），会话选模型变化时据此重建。
+    pub model_key: String,
     /// Keep the policy/hitl arms alive: adk holds them as `Arc<dyn ..>`.
     _policy: Arc<TierPolicy>,
     _hitl: Arc<HitlHandler>,
+}
+
+/// Stable identity for the effective LLM target.
+pub fn model_key(model: &str, base_url: &str, api_key: &str) -> String {
+    serde_json::json!([model, base_url, api_key]).to_string()
 }
 
 impl AgentRuntime {
@@ -89,6 +96,7 @@ pub fn assemble(
     Ok(AgentRuntime {
         runner,
         toolsets,
+        model_key: model_key(model, &settings.openai_base_url, &settings.openai_api_key),
         _policy: policy,
         _hitl: hitl,
     })

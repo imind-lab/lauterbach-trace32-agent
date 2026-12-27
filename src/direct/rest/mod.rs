@@ -34,7 +34,7 @@ use crate::direct::shape;
 /// `AgentRuntime` per sid; `running` tracks the in-flight turn per sid with
 /// its cancellation token (both Task 10).
 pub struct Core {
-    pub settings: crate::config::Config,
+    settings: std::sync::RwLock<crate::config::Config>,
     pub sessions: Mutex<BTreeMap<String, Value>>,
     pub messages: Mutex<BTreeMap<String, Vec<Value>>>,
     pub parts: Mutex<BTreeMap<String, Arc<Mutex<Vec<Value>>>>>,
@@ -57,13 +57,32 @@ impl Core {
             pending_perm: Mutex::new(HashMap::new()),
             pending_perm_meta: Mutex::new(HashMap::new()),
             always_allowed: Mutex::new(BTreeSet::new()),
-            settings,
+            settings: std::sync::RwLock::new(settings),
             sessions: Mutex::new(BTreeMap::new()),
             messages: Mutex::new(BTreeMap::new()),
             parts: Mutex::new(BTreeMap::new()),
             agents: Mutex::new(BTreeMap::new()),
             running: Mutex::new(BTreeMap::new()),
             tx,
+        }
+    }
+
+    /// 当前设置快照（`/connect` 等写盘后由 `reload_settings` 更新）。
+    pub fn settings(&self) -> crate::config::Config {
+        self.settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 重新按当前环境变量/文件链加载配置（写 config.json 后调用）。
+    pub fn reload_settings(&self) {
+        let cur = self.settings();
+        match crate::config::load(&|k| std::env::var(k).ok(), &cur.cwd, &cur.home) {
+            Ok(next) => {
+                *self.settings.write().unwrap_or_else(|e| e.into_inner()) = next;
+            }
+            Err(e) => eprintln!("[direct] 重新加载配置失败: {e}"),
         }
     }
 
@@ -91,19 +110,26 @@ pub async fn handle_rest(
         ("GET", ["project", "current"]) => misc::project_current(),
         ("GET", ["config", "providers"]) => providers::config_providers(core),
         ("GET", ["provider"]) => providers::provider_root(core),
+        ("GET", ["provider", "auth"]) => providers::provider_auth(),
         ("GET", ["model", "default"]) => providers::model_default(core),
         ("GET", ["model"]) => providers::model_list(core),
         ("GET", ["experimental", "capabilities"]) => misc::capabilities(),
         ("GET", ["experimental", "console"]) => misc::experimental_console(),
-        ("GET", ["agent"]) => providers::agent_list(),
-        ("GET", ["config"]) => misc::config_root(),
+        ("GET", ["agent"]) => providers::agent_list(core),
+        ("GET", ["config"]) => misc::config_root(core),
         ("GET", ["mcp"]) => misc::mcp_list(),
+        ("PUT", ["auth", pid]) => providers::auth_set(core, pid, body).await,
+        ("DELETE", ["auth", pid]) => providers::auth_remove(core, pid),
+        ("PUT", ["provider", pid, "models", mid]) => {
+            providers::provider_model_add(core, pid, mid, body)
+        }
         ("GET", ["session"]) => sessions::session_list(core),
         ("POST", ["session"]) => sessions::session_create(core, body),
         ("GET", ["session", "status"]) => sessions::session_status(core),
         ("GET", ["session", sid]) => sessions::session_get(core, sid),
         ("PATCH", ["session", sid]) => sessions::session_update(core, sid, body),
         ("GET", ["session", sid, "message"]) => sessions::session_messages(core, sid),
+        ("POST", ["session", sid, "model"]) => sessions::session_switch_model(core, sid, body),
         ("POST", ["session", sid, "message"]) => sessions::session_prompt(core, sid, body).await,
         ("POST", ["session", sid, "prompt"]) => sessions::session_prompt(core, sid, body).await,
         ("POST", ["session", sid, "abort"]) => sessions::session_abort(core, sid),
@@ -123,27 +149,74 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use crate::config::Config;
     use crate::safety::SafetyProfile;
     use crate::safety::regions::ProtectedRegions;
 
-    /// Minimal config with only the model/provider-related fields varying.
-    fn cfg(model: Option<&str>, provider: &str) -> Config {
+    static NEXT_HOME: AtomicU64 = AtomicU64::new(0);
+
+    fn tmp_home(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "t32-rest-{}-{}-{}-{}",
+            tag,
+            std::process::id(),
+            NEXT_HOME.fetch_add(1, Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join(".trace32-agent")).unwrap();
+        dir
+    }
+
+    fn cfg_with_home(home: PathBuf, model: Option<&str>, provider: &str) -> Config {
         Config {
             profile: SafetyProfile::Readonly,
             regions: ProtectedRegions::defaults(),
             host: "localhost".into(),
             port: 20000,
             protocol: "TCP".into(),
-            t32sys: std::path::PathBuf::from("/tmp/t32"),
+            t32sys: PathBuf::from("/tmp/t32"),
             hints: None,
             log_dir: None,
             model: model.map(str::to_string),
             model_provider: provider.into(),
             openai_base_url: "http://localhost:8000/v1".into(),
             openai_api_key: "local".into(),
-            servers: std::path::PathBuf::from("/tmp/mcpServers.json"),
+            provider_display_name: None,
+            model_display_name: None,
+            servers: PathBuf::from("/tmp/mcpServers.json"),
+            cwd: PathBuf::from("/tmp"),
+            home,
         }
+    }
+
+    /// Minimal config with only the model/provider-related fields varying.
+    fn cfg(model: Option<&str>, provider: &str) -> Config {
+        cfg_with_home(tmp_home("cfg"), model, provider)
+    }
+
+    fn write_cfg(home: &Path, value: &Value) {
+        std::fs::write(
+            home.join(".trace32-agent/config.json"),
+            serde_json::to_string_pretty(value).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn read_cfg(home: &Path) -> Value {
+        serde_json::from_str(
+            &std::fs::read_to_string(home.join(".trace32-agent/config.json")).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn loaded_cfg(home: &Path) -> Config {
+        crate::config::load(&|_| None, home, home).unwrap()
     }
 
     fn core(settings: Config) -> Arc<Core> {
@@ -160,35 +233,99 @@ mod tests {
 
     #[tokio::test]
     async fn providers_route_config_driven() {
-        let c = core(cfg(Some("Qwen3.5-4B-MLX-4bit"), "openai"));
+        let home = tmp_home("providers");
+        write_cfg(
+            &home,
+            &json!({
+                "model": "sglang/DeepSeek-V4",
+                "provider": {
+                    "sglang": {
+                        "name": "SGLang",
+                        "options": {"baseURL": "http://127.0.0.1:30000/v1", "apiKey": "sk-x"},
+                        "models": {"DeepSeek-V4": {"name": "DeepSeek V4"}}
+                    }
+                }
+            }),
+        );
+        let c = core(loaded_cfg(&home));
         let q = json!({});
         let (st, b) = handle_rest(&c, "GET", "/config/providers", &q, &json!({})).await;
         assert_eq!(st, 200);
-        // SDK 类型钉死: models 是 {modelID: Model} 对象、default 是 {providerID: modelID} 映射
-        let p = &b["providers"][0];
-        assert_eq!(p["id"], "openai");
-        assert!(p["models"].get("Qwen3.5-4B-MLX-4bit").is_some());
+        let providers = b["providers"].as_array().unwrap();
+        assert_eq!(providers.len(), 2);
+        // 虚拟 t32 永远第一；显示名与真实 provider 同名时改为 TRACE32
+        let virt = &providers[0];
+        assert_eq!(virt["id"], "t32");
+        assert_eq!(virt["name"], "TRACE32");
+        assert_eq!(virt["models"]["trace32"]["id"], "trace32");
+        assert_eq!(virt["models"]["trace32"]["name"], "DeepSeek V4");
         assert_eq!(
-            p["models"]["Qwen3.5-4B-MLX-4bit"]["api"]["url"],
-            "http://localhost:8000/v1"
+            virt["models"]["trace32"]["realModel"],
+            json!({"providerID": "sglang", "modelID": "DeepSeek-V4"})
         );
-        assert_eq!(b["default"]["openai"], "Qwen3.5-4B-MLX-4bit");
+        let real = &providers[1];
+        assert_eq!(real["id"], "sglang");
+        assert_eq!(real["name"], "SGLang");
+        assert_eq!(real["source"], "config");
+        assert_eq!(real["models"]["DeepSeek-V4"]["providerID"], "sglang");
+        assert_eq!(real["models"]["DeepSeek-V4"]["name"], "DeepSeek V4");
+        assert_eq!(real["models"]["DeepSeek-V4"]["family"], "sglang");
+        assert_eq!(real["models"]["DeepSeek-V4"]["api"]["url"], "");
+        assert_eq!(
+            real["models"]["DeepSeek-V4"]["api"]["npm"],
+            "@ai-sdk/openai-compatible"
+        );
+        assert_eq!(b["default"], json!({"sglang": "DeepSeek-V4"}));
+
         let (st, b2) = handle_rest(&c, "GET", "/provider", &q, &json!({})).await;
         assert_eq!(st, 200);
-        assert_eq!(b2["default"]["openai"], "Qwen3.5-4B-MLX-4bit");
+        assert_eq!(b2["default"], json!({"sglang": "DeepSeek-V4"}));
+        assert_eq!(b2["all"], json!([{"id": "sglang", "name": "SGLang"}]));
+        assert_eq!(b2["connected"], json!(["sglang"]));
+
         let (st, b3) = handle_rest(&c, "GET", "/model", &q, &json!({})).await;
         assert_eq!(st, 200);
-        assert_eq!(b3["data"][0]["id"], "Qwen3.5-4B-MLX-4bit");
+        assert_eq!(b3["data"][0]["id"], "trace32");
+        assert_eq!(b3["data"][0]["providerID"], "t32");
+        assert_eq!(b3["data"][0]["name"], "DeepSeek V4");
+        let (st, b4) = handle_rest(&c, "GET", "/model/default", &q, &json!({})).await;
+        assert_eq!(st, 200);
+        assert_eq!(b4["data"]["id"], "trace32");
+
+        let (st, b5) = handle_rest(&c, "GET", "/agent", &q, &json!({})).await;
+        assert_eq!(st, 200);
+        assert_eq!(
+            b5[0]["model"],
+            json!({"providerID": "sglang", "modelID": "DeepSeek-V4"})
+        );
+        let (st, b6) = handle_rest(&c, "GET", "/config", &q, &json!({})).await;
+        assert_eq!(st, 200);
+        assert_eq!(b6["model"], "sglang/DeepSeek-V4");
     }
 
     #[tokio::test]
-    async fn providers_route_empty_when_no_model() {
-        let c = core(cfg(None, "openai"));
+    async fn providers_route_virtual_default_when_no_model() {
+        let c = core(cfg(None, ""));
         let q = json!({});
         let (st, b) = handle_rest(&c, "GET", "/config/providers", &q, &json!({})).await;
         assert_eq!(st, 200);
-        assert_eq!(b["providers"].as_array().unwrap().len(), 0); // 空数组存活
-        assert!(b["default"].is_object());
+        let providers = b["providers"].as_array().unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0]["id"], "t32");
+        assert_eq!(providers[0]["name"], "");
+        assert_eq!(providers[0]["models"]["trace32"]["name"], "未配置模型");
+        assert!(providers[0]["models"]["trace32"].get("realModel").is_none());
+        assert_eq!(b["default"], json!({"t32": "trace32"}));
+
+        let (st, b2) = handle_rest(&c, "GET", "/config", &q, &json!({})).await;
+        assert_eq!(st, 200);
+        assert_eq!(b2["model"], "t32/trace32");
+        let (st, b3) = handle_rest(&c, "GET", "/agent", &q, &json!({})).await;
+        assert_eq!(st, 200);
+        assert_eq!(
+            b3[0]["model"],
+            json!({"providerID": "t32", "modelID": "trace32"})
+        );
     }
 
     #[tokio::test]
@@ -440,5 +577,485 @@ mod tests {
         assert_eq!(st, 200);
         assert_eq!(b["aborted"], true);
         assert!(tok.is_cancelled(), "abort 必须取消在飞回合的 token");
+    }
+
+    // ---- 统一 config.json：provider / auth / models / session model ----
+
+    /// 本地 OpenAI 兼容 `/models` 桩：记录请求原文，返回给定状态与 body。
+    fn spawn_models_server(
+        status: &'static str,
+        body: &'static str,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut data = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !data.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => data.extend_from_slice(&buf[..n]),
+                    }
+                }
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&data).to_string());
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    #[tokio::test]
+    async fn auth_set_validates_and_persists_key() {
+        let c = core(cfg(None, ""));
+        let q = json!({});
+        let (st, b) = handle_rest(&c, "PUT", "/auth/t32", &q, &json!({"key": "k"})).await;
+        assert_eq!(st, 400);
+        assert_eq!(b["error"], "virtual provider t32 takes no api key");
+
+        let (st, b) = handle_rest(&c, "PUT", "/auth/Bad!", &q, &json!({"key": "k"})).await;
+        assert_eq!(st, 400);
+        assert_eq!(b["error"], "invalid provider id: 'Bad!'");
+
+        for bad in [
+            json!({"type": "oauth", "key": "k"}),
+            json!({"type": null, "key": "k"}),
+            json!({"key": ""}),
+            json!({"type": "api"}),
+        ] {
+            let (st, b) = handle_rest(&c, "PUT", "/auth/myprov", &q, &bad).await;
+            assert_eq!(st, 400, "bad body {bad}");
+            assert_eq!(b["error"], "expected {type: 'api', key: <non-empty str>}");
+        }
+
+        let (st, b) = handle_rest(&c, "PUT", "/auth/myprov", &q, &json!({"key": "sk-1"})).await;
+        assert_eq!(st, 200);
+        assert_eq!(b, json!(true));
+        let cfg = read_cfg(&c.settings().home);
+        assert_eq!(cfg["provider"]["myprov"]["name"], "myprov");
+        assert_eq!(cfg["provider"]["myprov"]["options"]["apiKey"], "sk-1");
+        assert!(
+            cfg["provider"]["myprov"]["options"]
+                .get("baseURL")
+                .is_none()
+        );
+        assert!(cfg.get("model").is_none());
+    }
+
+    #[tokio::test]
+    async fn auth_set_discovers_models_and_sets_default() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (base, handle) = spawn_models_server(
+            "200 OK",
+            r#"{"data":[{"id":"m-one"},{"id":"m-two"}]}"#,
+            seen.clone(),
+        );
+        let home = tmp_home("discover");
+        let c = core(loaded_cfg(&home));
+        let (st, b) = handle_rest(
+            &c,
+            "PUT",
+            "/auth/local",
+            &json!({}),
+            &json!({
+                "type": "api",
+                "key": "sk-test",
+                "metadata": {"baseURL": base}
+            }),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(b, json!(true));
+        handle.join().unwrap();
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let req = seen[0].to_ascii_lowercase();
+        assert!(req.contains("get /v1/models "), "{req}");
+        assert!(req.contains("authorization: bearer sk-test"), "{req}");
+
+        let cfg = read_cfg(&home);
+        let entry = &cfg["provider"]["local"];
+        assert_eq!(entry["options"]["apiKey"], "sk-test");
+        assert_eq!(entry["options"]["baseURL"], base);
+        let models = entry["models"].as_object().unwrap();
+        assert!(models.contains_key("m-one") && models.contains_key("m-two"));
+        let m1 = &entry["models"]["m-one"];
+        assert_eq!(m1["name"], "m-one");
+        assert_eq!(m1["temperature"], json!(0.6));
+        assert_eq!(m1["topP"], json!(0.95));
+        assert_eq!(m1["topK"], Value::Null);
+        assert_eq!(m1["reasoning"], json!(true));
+        assert_eq!(m1["reasoningEffort"], json!("medium"));
+        assert_eq!(cfg["model"], "local/m-one");
+        assert_eq!(c.settings().model.as_deref(), Some("m-one"));
+        assert_eq!(c.settings().model_provider, "local");
+    }
+
+    #[tokio::test]
+    async fn auth_set_existing_models_skips_discovery_and_sets_first_default() {
+        let home = tmp_home("existing-models");
+        write_cfg(
+            &home,
+            &json!({
+                "provider": {
+                    "existing": {
+                        "name": "Existing",
+                        "options": {"baseURL": "http://127.0.0.1:1/v1"},
+                        "models": {"m1": {"name": "M1", "temperature": 0.2}}
+                    }
+                }
+            }),
+        );
+        let c = core(loaded_cfg(&home));
+        let (st, b) = handle_rest(
+            &c,
+            "PUT",
+            "/auth/existing",
+            &json!({}),
+            &json!({"key": "sk-new"}),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(b, json!(true));
+        let cfg = read_cfg(&home);
+        assert_eq!(cfg["provider"]["existing"]["options"]["apiKey"], "sk-new");
+        assert_eq!(
+            cfg["provider"]["existing"]["models"]["m1"]["temperature"],
+            0.2
+        );
+        assert_eq!(cfg["model"], "existing/m1");
+    }
+
+    #[tokio::test]
+    async fn auth_set_discovery_http_error_is_silent() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (base, handle) = spawn_models_server(
+            "500 Internal Server Error",
+            r#"{"error":"x"}"#,
+            seen.clone(),
+        );
+        let home = tmp_home("discover-fail");
+        let c = core(loaded_cfg(&home));
+        let (st, b) = handle_rest(
+            &c,
+            "PUT",
+            "/auth/lo",
+            &json!({}),
+            &json!({"key": "none", "metadata": {"baseURL": base}}),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(b, json!(true));
+        handle.join().unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(!seen[0].to_ascii_lowercase().contains("authorization:"));
+        let cfg = read_cfg(&home);
+        assert_eq!(cfg["provider"]["lo"]["options"]["apiKey"], "none");
+        assert!(cfg["provider"]["lo"].get("models").is_none());
+        assert!(cfg.get("model").is_none());
+    }
+
+    #[tokio::test]
+    async fn auth_remove_removes_only_api_key() {
+        let c = core(cfg(None, ""));
+        let q = json!({});
+        let (st, b) = handle_rest(&c, "DELETE", "/auth/t32", &q, &json!({})).await;
+        assert_eq!(st, 400);
+        assert_eq!(b["error"], "invalid provider id: 't32'");
+        let (st, b) = handle_rest(&c, "DELETE", "/auth/Bad!", &q, &json!({})).await;
+        assert_eq!(st, 400);
+        assert_eq!(b["error"], "invalid provider id: 'Bad!'");
+        let (st, b) = handle_rest(&c, "DELETE", "/auth/nope", &q, &json!({})).await;
+        assert_eq!(st, 200);
+        assert_eq!(b, json!(false));
+
+        handle_rest(&c, "PUT", "/auth/openai", &q, &json!({"key": "sk"})).await;
+        let (st, b) = handle_rest(&c, "DELETE", "/auth/openai", &q, &json!({})).await;
+        assert_eq!(st, 200);
+        assert_eq!(b, json!(true));
+        let cfg = read_cfg(&c.settings().home);
+        assert!(cfg["provider"]["openai"]["options"].get("apiKey").is_none());
+        assert_eq!(cfg["provider"]["openai"]["name"], "openai");
+        let (st, b) = handle_rest(&c, "DELETE", "/auth/openai", &q, &json!({})).await;
+        assert_eq!(st, 200);
+        assert_eq!(b, json!(false));
+    }
+
+    #[tokio::test]
+    async fn provider_model_add_validates_and_merges() {
+        let home = tmp_home("model-add");
+        write_cfg(
+            &home,
+            &json!({
+                "provider": {
+                    "p": {
+                        "options": {"baseURL": "http://127.0.0.1:30000/v1"},
+                        "models": {"old": {"name": "Old", "temperature": 0.1}}
+                    },
+                    "nobase": {"options": {}}
+                }
+            }),
+        );
+        let c = core(loaded_cfg(&home));
+        let q = json!({});
+
+        let (st, b) = handle_rest(&c, "PUT", "/provider/t32/models/m", &q, &json!({})).await;
+        assert_eq!(st, 400);
+        assert_eq!(b["error"], "virtual provider t32 takes no models");
+        let (st, b) = handle_rest(&c, "PUT", "/provider/Bad/models/m", &q, &json!({})).await;
+        assert_eq!(st, 400);
+        assert_eq!(b["error"], "invalid provider id: 'Bad'");
+        let (st, b) = handle_rest(&c, "PUT", "/provider/p/models/%20", &q, &json!({})).await;
+        assert_eq!(st, 400);
+        assert_eq!(b["error"], "invalid model id");
+        let long = "a".repeat(201);
+        let (st, b) = handle_rest(
+            &c,
+            "PUT",
+            &format!("/provider/p/models/{long}"),
+            &q,
+            &json!({}),
+        )
+        .await;
+        assert_eq!(st, 400);
+        assert_eq!(b["error"], "invalid model id");
+        for bad_name in [
+            json!({"name": ""}),
+            json!({"name": "   "}),
+            json!({"name": 5}),
+        ] {
+            let (st, b) = handle_rest(&c, "PUT", "/provider/p/models/m", &q, &bad_name).await;
+            assert_eq!(st, 400, "bad name {bad_name}");
+            assert_eq!(b["error"], "name must be a non-empty string or omitted");
+        }
+        let (st, b) = handle_rest(&c, "PUT", "/provider/missing/models/m", &q, &json!({})).await;
+        assert_eq!(st, 404);
+        assert_eq!(
+            b["error"],
+            "provider 'missing' not found (connect it and set baseURL first)"
+        );
+        let (st, b) = handle_rest(&c, "PUT", "/provider/nobase/models/m", &q, &json!({})).await;
+        assert_eq!(st, 400);
+        assert_eq!(
+            b["error"],
+            "provider 'nobase' has no baseURL (set it in /connect custom flow)"
+        );
+
+        let (st, b) = handle_rest(
+            &c,
+            "PUT",
+            "/provider/p/models/m-new",
+            &q,
+            &json!({"name": "  Nice  "}),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(
+            b,
+            json!({"providerID": "p", "modelID": "m-new", "name": "Nice"})
+        );
+        let mut cfg = read_cfg(&home);
+        assert_eq!(cfg["model"], "p/m-new");
+        assert_eq!(cfg["provider"]["p"]["models"]["m-new"]["name"], "Nice");
+        assert_eq!(cfg["provider"]["p"]["models"]["m-new"]["topP"], 0.95);
+        // 改名走键级合并：保留旧模型已配的采样键
+        cfg["provider"]["p"]["models"]["old"]["temperature"] = json!(0.33);
+        write_cfg(&home, &cfg);
+        let (st, b) = handle_rest(
+            &c,
+            "PUT",
+            "/provider/p/models/old",
+            &q,
+            &json!({"name": "Old Renamed"}),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(b["name"], "Old Renamed");
+        let cfg = read_cfg(&home);
+        assert_eq!(cfg["provider"]["p"]["models"]["old"]["name"], "Old Renamed");
+        assert_eq!(cfg["provider"]["p"]["models"]["old"]["temperature"], 0.33);
+        // 已配置默认不被后续 Add model 覆盖
+        assert_eq!(cfg["model"], "p/m-new");
+        // name 省略 / null 合法，返回 null
+        for body in [json!({}), json!({"name": null})] {
+            let mid = if body.get("name").is_some() {
+                "m-null"
+            } else {
+                "m-omit"
+            };
+            let (st, b) =
+                handle_rest(&c, "PUT", &format!("/provider/p/models/{mid}"), &q, &body).await;
+            assert_eq!(st, 200);
+            assert_eq!(b, json!({"providerID": "p", "modelID": mid, "name": null}));
+        }
+    }
+
+    #[tokio::test]
+    async fn session_switch_model_persists_and_publishes() {
+        let home = tmp_home("switch");
+        write_cfg(
+            &home,
+            &json!({
+                "provider": {
+                    "p": {
+                        "options": {"baseURL": "http://127.0.0.1:30000/v1"},
+                        "models": {"m": {"name": "M"}}
+                    }
+                }
+            }),
+        );
+        let (c, mut rx) = core_with_rx(loaded_cfg(&home));
+        let q = json!({});
+        let (st, _) = handle_rest(&c, "POST", "/session", &q, &json!({"id": "ses_z"})).await;
+        assert_eq!(st, 200);
+        while rx.try_recv().is_ok() {}
+
+        let (st, b) = handle_rest(
+            &c,
+            "POST",
+            "/session/ses_z/model",
+            &q,
+            &json!({"model": {"providerID": "p", "id": "m"}}),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(b["model"], json!({"providerID": "p", "modelID": "m"}));
+        assert_eq!(read_cfg(&home)["model"], "p/m");
+        assert_eq!(c.settings().model.as_deref(), Some("m"));
+        assert_eq!(c.settings().model_provider, "p");
+        let mut saw_updated = false;
+        while let Ok(frame) = rx.try_recv() {
+            if frame["frame"]["payload"]["type"] == "session.updated" {
+                let info = &frame["frame"]["payload"]["properties"]["info"];
+                if info["id"] == "ses_z" && info["model"]["modelID"] == "m" {
+                    saw_updated = true;
+                }
+            }
+        }
+        assert!(saw_updated, "切换已有会话模型必须发布 session.updated");
+
+        // 未知会话：返回壳 {id, model}；已配置默认不被覆盖
+        let (st, b) = handle_rest(
+            &c,
+            "POST",
+            "/session/ghost/model",
+            &q,
+            &json!({"model": {"providerID": "other", "modelID": "x"}}),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(
+            b,
+            json!({"id": "ghost", "model": {"providerID": "other", "modelID": "x"}})
+        );
+        assert_eq!(read_cfg(&home)["model"], "p/m");
+
+        // 非 dict / 缺 model → 虚拟默认
+        let (st, b) = handle_rest(
+            &c,
+            "POST",
+            "/session/ses_z/model",
+            &q,
+            &json!({"model": "bad"}),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(
+            b["model"],
+            json!({"providerID": "t32", "modelID": "trace32"})
+        );
+        assert_eq!(read_cfg(&home)["model"], "p/m");
+    }
+
+    #[tokio::test]
+    async fn session_prompt_model_updates_session_and_persists_default() {
+        let home = tmp_home("prompt-model");
+        write_cfg(
+            &home,
+            &json!({
+                "provider": {
+                    "p": {
+                        "options": {"baseURL": "http://127.0.0.1:30000/v1"},
+                        "models": {"m": {"name": "M"}}
+                    }
+                }
+            }),
+        );
+        let (c, mut rx) = core_with_rx(loaded_cfg(&home));
+        let q = json!({});
+        let (st, _) = handle_rest(&c, "POST", "/session", &q, &json!({"id": "ses_p"})).await;
+        assert_eq!(st, 200);
+        while rx.try_recv().is_ok() {}
+
+        // 阻止真正 spawn 回合（busy guard）：只验证模型落盘/更新/事件与回显。
+        let tok = CancellationToken::new();
+        c.running.lock().unwrap().insert("ses_p".to_string(), tok);
+        let (st, b) = handle_rest(
+            &c,
+            "POST",
+            "/session/ses_p/message",
+            &q,
+            &json!({"text": "hi", "model": {"providerID": "p", "modelID": "m"}}),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(b["role"], "user");
+        assert_eq!(b["model"], json!({"providerID": "p", "modelID": "m"}));
+        assert_eq!(read_cfg(&home)["model"], "p/m");
+        let sess = c.sessions.lock().unwrap().get("ses_p").cloned().unwrap();
+        assert_eq!(sess["model"], json!({"providerID": "p", "modelID": "m"}));
+        let mut saw_updated = false;
+        while let Ok(frame) = rx.try_recv() {
+            if frame["frame"]["payload"]["type"] == "session.updated" {
+                let info = &frame["frame"]["payload"]["properties"]["info"];
+                if info["id"] == "ses_p" && info["model"]["modelID"] == "m" {
+                    saw_updated = true;
+                }
+            }
+        }
+        assert!(saw_updated, "prompt 携带模型变更必须发布 session.updated");
+    }
+
+    #[tokio::test]
+    async fn session_create_defaults_to_configured_real_model_pair() {
+        let home = tmp_home("create-pair");
+        write_cfg(
+            &home,
+            &json!({
+                "model": "p/m",
+                "provider": {
+                    "p": {
+                        "options": {"baseURL": "http://127.0.0.1:30000/v1"},
+                        "models": {"m": {"name": "M"}}
+                    }
+                }
+            }),
+        );
+        let c = core(loaded_cfg(&home));
+        let (st, s) =
+            handle_rest(&c, "POST", "/session", &json!({}), &json!({"id": "ses_c"})).await;
+        assert_eq!(st, 200);
+        assert_eq!(s["model"], json!({"providerID": "p", "modelID": "m"}));
+        let (st, s2) = handle_rest(
+            &c,
+            "POST",
+            "/session",
+            &json!({}),
+            &json!({"id": "ses_c2", "model": {"providerID": "p", "id": "m"}}),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(s2["model"], json!({"providerID": "p", "modelID": "m"}));
     }
 }

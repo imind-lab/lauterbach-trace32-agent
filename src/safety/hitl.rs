@@ -180,7 +180,11 @@ mod tests {
             model_provider: "openai".into(),
             openai_base_url: "http://localhost:8000/v1".into(),
             openai_api_key: "local".into(),
+            provider_display_name: None,
+            model_display_name: None,
             servers: std::path::PathBuf::from("/tmp/mcpServers.json"),
+            cwd: std::path::PathBuf::from("/tmp"),
+            home: std::path::PathBuf::from("/tmp/t32-test-home"),
         }
     }
 

@@ -120,9 +120,10 @@ src/
   bin/trace32-cli.rs   # trace32-cli：无 TUI，stdin/stdout 交互，--one/-y
   direct/              # NDJSON 直连后端：帧循环、stdout 私有 fd、REST 路由、事件翻译
   agent/               # adk 装配：LlmAgent/Runner、prompt、session、事件翻译、子 agent
-  mcp/                 # mcpServers.json / config.json 解析、connector、工具分类
+  mcp/                 # mcpServers.json / config.json mcp 回退解析、connector、工具分类
   safety/              # profile、ToolPolicy、regions、approval、audit
-  config/              # CLI 参数 + env + 配置文件的解析与优先级
+  config/              # CLI 参数 + env + 配置文件解析与优先级
+  config_json.rs       # ~/.trace32-agent/config.json 读写/模型解析/MCP 转换（原子写盘）
 tui/agent-tui/       # agent-tui 前端库（git submodule @ tag v0.1.1，bun workspace member）——尽量不改
   packages/tui/src/    # 界面源码：routes / feature-plugins/sidebar / ui(dialog*) / config/keybind.ts / theme
   packages/opencode/src/cli/tui/direct.ts  # 直连运输层（仅适配 spawn 那一行）
@@ -130,7 +131,8 @@ tui/agent-tui/       # agent-tui 前端库（git submodule @ tag v0.1.1，bun wo
 
 ## MCP 集成契约（这些点必须按实际行为来）
 
-- **连接方式 config-driven，两种都支持**：`stdio`（agent spawn broker 子进程并负责生命周期）或 `streamable_http`（连已在运行的 URL）。配置形状沿用 `mcpServers.json`，`transport` 字段驱动：`stdio` + `command` 数组，或 `streamable_http` + `url`。对应 adk-tool 的 `McpToolset` + `TokioChildProcess`（feature `mcp`）或 `McpHttpClientBuilder`（feature `mcp-http`）。
+- **连接方式 config-driven，两种都支持**：`stdio`（agent spawn broker 子进程并负责生命周期）或 `streamable_http`（连已在运行的 URL）。`mcpServers.json` 用 `transport` 字段驱动：`stdio` + `command` 数组，或 `streamable_http` + `url`（同时容忍 `{"mcpServers": {...}}` 包装、`env`/`environment` 与 `headers`）；`config.json` 的 `mcp.<server>` 用 `type: "local"` / `"remote"`。对应 adk-tool 的 `McpToolset` + `TokioChildProcess`（feature `mcp`）或 `McpHttpClientBuilder`（feature `mcp-http`）。
+- **MCP 配置回退链**：`T32_SERVERS`（默认 `<cwd>/mcpServers.json`）文件存在优先；默认文件名不存在时依次回退 `~/.trace32-agent/config.json` 的 `mcp` 对象（存在即用，空对象也停止回退）→ `~/.trace32-agent/mcpServers.json`。自定义文件名不存在直接报错不回退。stdio server 的显式 `env`/`environment` 注入子进程；`T32_HOST` / `T32_PORT` / `T32SYS` / `T32_SYS`（及可选 `T32_HINTS`）作为缺省注入，不覆盖显式值。
 - **broker 当二进制用，不要当库链接**。它是 MCP stdio server（`publish = false`，未上 crates.io）：从 `git@github.com:imind-lab/lauterbach-trace32-mcp.git` 构建/安装后，以 `command` 数组拉起。绕过 MCP 协议直接链接其内部模块会破坏工具契约与错误形状。
 - **每个 toolset 必须 `with_name(...)`**：adk 用 toolset 名生成工具来源 `mcp:<name>`，而工具审批/策略可以按来源绑定；两个 server 共用默认名会共享同一身份。
 - **工具名精确匹配，注意 `break_`**：执行暂停工具叫 `break_`（Rust 关键字规避），不是 `break`。策略规则、过滤表、测试都写精确名。
@@ -161,13 +163,19 @@ tui/agent-tui/       # agent-tui 前端库（git submodule @ tag v0.1.1，bun wo
 
 ## 配置与环境变量
 
-解析优先级（高 → 低）：真实环境变量 > `TRACE32_ENV_FILE` > `./.env` > `~/.trace32-agent/config.json` > `~/.trace32-agent/.env`。CLI 参数覆盖以上全部（连接类参数优先于环境变量）。配置文件 `mcpServers.json` 优先于 `config.json` 的 `mcp` 段。
+统一用户配置文件是 `~/.trace32-agent/config.json`（opencode 风格，完整示例 `config.example.json`，规格 `docs/specs/2026-12-27-config-json-unification.md`）。后端读写同一份文件：
+
+- **读**：容忍 BOM；缺失/损坏/非对象按空对象。模型/provider 段为顶层 `model`（`"<pid>/<mid>"`，`#variant` 剥离；裸模型名 + 唯一 provider 段自动选中）、可选 `providerName`、`provider.<pid>.{name,options.{baseURL,apiKey},models.<mid>}`（模型条目带 `name` 及模型级默认键 `temperature=0.6, topP=0.95, topK=null, reasoning=true, reasoningEffort="medium"`）。只采用选中 provider 的 options；旧扁平键仍兼容。
+- **写**：`src/config_json.rs` 提供 `save_provider_api_key` / `save_provider_models`（键级合并 + 补模型默认五键）/ `remove_provider_api_key` / `set_default_model` / `ensure_model_level_defaults`（直连后端启动时补齐既有模型条目，幂等）；写 `config.json.tmp` 后原子 rename、2 空格缩进保留中文与未知键。TUI 的 `PUT /auth/{pid}`、`PUT /provider/{pid}/models/{mid}`、自动发现 `{baseURL}/models`、会话模型切换（`POST /session/{sid}/model` 与 prompt body.model）落盘后 `Core.reload_settings()`；每回合按会话模型从 config.json 构建有效模型，runtime 按 `(model, baseURL, apiKey)` 缓存键重建。
+- **MCP**：回退链与 `config.json` 的 `mcp` 段（`type: "local"` / `"remote"`）见「MCP 集成契约」。
+- **解析优先级**（高 → 低）：真实环境变量 > `TRACE32_ENV_FILE` > `./.env` > `~/.trace32-agent/config.json` > `~/.trace32-agent/.env`。CLI 参数覆盖以上全部（连接类参数优先于环境变量）。`mcpServers.json` 存在时优先于 `config.json` 的 `mcp` 段（详见回退链）。
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `TRACE32_PROFILE` | `readonly` | `readonly` / `control` / `full` |
 | `TRACE32_MODEL` | — | 模型 id（未配置时 UI 显示「未配置模型」，提交指令引导去配置，不当作错误） |
 | `TRACE32_MODEL_PROVIDER` | — | `provider/model` 的 provider 段 id |
+| `TRACE32_PROVIDER_NAME` / `TRACE32_MODEL_NAME` | — | provider / 模型显示名覆盖 |
 | `TRACE32_OPENAI_BASE_URL` | `http://localhost:8000/v1` | OpenAI 兼容端点（vLLM/sglang/Ollama/LM Studio） |
 | `TRACE32_OPENAI_API_KEY` | `local` | 端点 key |
 | `TRACE32_REGIONS` | 内置 STM32-like 表 | JSON 数组 `[{start,end,access,name?}]`，`access ∈ {ro,rw,flash,reserved}`，用户项优先、部分覆盖时默认项保留 |

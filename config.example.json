@@ -1,0 +1,47 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "sglang/DeepSeek-V4-Flash-0731",
+  "providerName": "本地 SGLang",
+  "provider": {
+    "sglang": {
+      "name": "SGLang",
+      "options": {
+        "baseURL": "http://localhost:30000/v1",
+        "apiKey": "none"
+      },
+      "models": {
+        "DeepSeek-V4-Flash-0731": {
+          "name": "DeepSeek V4 Flash",
+          "temperature": 0.6,
+          "topP": 0.95,
+          "topK": null,
+          "reasoning": true,
+          "reasoningEffort": "medium"
+        }
+      }
+    },
+    "openai-compatible": {
+      "name": "OpenAI Compatible",
+      "options": {
+        "baseURL": "http://localhost:8000/v1",
+        "apiKey": "sk-replace-me"
+      },
+      "models": {
+        "qwen3-coder": {
+          "name": "Qwen3 Coder"
+        }
+      }
+    }
+  },
+  "mcp": {
+    "trace32": {
+      "type": "local",
+      "command": ["lauterbach-trace32-mcp"],
+      "environment": {
+        "T32_HOST": "localhost",
+        "T32_PORT": "20000"
+      },
+      "disabled": false
+    }
+  }
+}

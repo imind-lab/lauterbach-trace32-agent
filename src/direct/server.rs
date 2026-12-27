@@ -215,6 +215,12 @@ pub async fn run_server() -> i32 {
     let home = std::env::var("HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| cwd.clone());
+    // 存量迁移：给既有模型条目补齐模型级配置键（幂等，失败不挡启动）。
+    match crate::config_json::ensure_model_level_defaults(&home) {
+        Ok(true) => eprintln!("[direct] config.json: 已给既有模型条目补齐模型级配置键"),
+        Ok(false) => {}
+        Err(e) => eprintln!("[direct] config.json 模型级配置迁移失败: {e}"),
+    }
     let settings = match crate::config::load(&|k| std::env::var(k).ok(), &cwd, &home) {
         Ok(s) => s,
         Err(msg) => {

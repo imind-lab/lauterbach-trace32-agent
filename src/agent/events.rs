@@ -360,26 +360,115 @@ async fn startup_failed(
     finish_contract(core, sid, asst, stream).await;
 }
 
+/// 有效模型配置：会话选真实 provider 时按 config.json 的 baseURL/apiKey
+/// 构建；否则回落全局设置（env/config.json 默认模型）。
+struct EffectiveModel {
+    model: String,
+    base_url: String,
+    api_key: String,
+    label: String,
+}
+
+fn resolve_effective_model(
+    core: &Core,
+    sid: &str,
+    settings: &crate::config::Config,
+) -> EffectiveModel {
+    if let Some(m) = session_model(core, sid) {
+        let pid = m
+            .get("providerID")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let mid = m
+            .get("modelID")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !pid.is_empty() && pid != shape::PROVIDER_ID {
+            let cfg = crate::config_json::load_config_json(&settings.home);
+            let opts = cfg
+                .get("provider")
+                .and_then(Value::as_object)
+                .and_then(|p| p.get(pid))
+                .and_then(Value::as_object)
+                .and_then(|e| e.get("options"))
+                .and_then(Value::as_object);
+            let base = opts
+                .and_then(|o| o.get("baseURL"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            if let (Some(base), Some(mid)) = (base, (!mid.is_empty()).then(|| mid.to_string())) {
+                let key = opts
+                    .and_then(|o| o.get("apiKey"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("none")
+                    .to_string();
+                return EffectiveModel {
+                    label: format!("{pid}/{mid}"),
+                    model: mid,
+                    base_url: base,
+                    api_key: key,
+                };
+            }
+            eprintln!(
+                "[direct] config.json 无 provider.{pid} 可用段（缺 baseURL 或段不存在），保持当前默认"
+            );
+        }
+    }
+    EffectiveModel {
+        model: settings.model.clone().unwrap_or_default(),
+        base_url: settings.openai_base_url.clone(),
+        api_key: settings.openai_api_key.clone(),
+        label: settings
+            .model
+            .clone()
+            .unwrap_or_else(|| "未配置模型".to_string()),
+    }
+}
+
 /// Lazily build (and cache per sid) the agent runtime: MCP toolsets +
 /// policy + HITL handler + runner. Failures are not cached so the next
-/// prompt can retry.
+/// prompt can retry. 缓存按会话 + 有效模型键校验，模型切换时关闭旧 toolset
+/// 并重建。
 async fn ensure_runtime(
     core: &Arc<Core>,
     sid: &str,
 ) -> Result<Arc<crate::agent::AgentRuntime>, String> {
-    if let Some(rt) = core.agents.lock().unwrap().get(sid) {
-        return Ok(rt.clone());
+    let settings = core.settings();
+    let effective = resolve_effective_model(core, sid, &settings);
+    let desired_key =
+        crate::agent::model_key(&effective.model, &effective.base_url, &effective.api_key);
+    {
+        let agents = core.agents.lock().unwrap();
+        if let Some(rt) = agents.get(sid)
+            && rt.model_key == desired_key
+        {
+            return Ok(rt.clone());
+        }
     }
-    let servers = crate::mcp::config::parse_servers(&core.settings.servers)
-        .map_err(|e| format!("MCP 配置加载失败：{e}"))?;
+    let old = { core.agents.lock().unwrap().remove(sid) };
+    if let Some(old) = old {
+        old.close_all().await;
+    }
+    let mut servers =
+        crate::mcp::config::parse_servers_with_home(&settings.servers, &settings.home)
+            .map_err(|e| format!("MCP 配置加载失败：{e}"))?;
+    crate::mcp::config::apply_connection_env_defaults(&mut servers, &settings);
     let toolsets = crate::mcp::registry::connect_servers(&servers).await?;
-    let policy = Arc::new(TierPolicy::new(
-        core.settings.profile,
-        core.settings.regions.clone(),
-    ));
+    let policy = Arc::new(TierPolicy::new(settings.profile, settings.regions.clone()));
     let hitl = Arc::new(HitlHandler::new(core.clone()));
-    let rt = crate::agent::assemble(&core.settings, toolsets, policy, hitl)
+    let mut effective_settings = settings;
+    effective_settings.model = Some(effective.model.clone());
+    effective_settings.openai_base_url = effective.base_url.clone();
+    effective_settings.openai_api_key = effective.api_key.clone();
+    let rt = crate::agent::assemble(&effective_settings, toolsets, policy, hitl)
         .map_err(|e| format!("agent 装配失败：{e}"))?;
+    eprintln!("[direct] 会话模型 → {}", effective.label);
     let rt = Arc::new(rt);
     core.agents
         .lock()
@@ -984,5 +1073,137 @@ mod tests {
         assert_eq!(d1, vec![Diff::Part(call_part("call_1", "get_state"))]);
         let d2 = route_parts(&mut seen, false, &[call_part("call_1", "get_state")]);
         assert_eq!(d2, Vec::<Diff>::new(), "同 call id 终帧重放不重复报");
+    }
+
+    // ---- 有效模型解析与 runtime 重建 ----
+
+    fn core_with_config(tag: &str, config: &Value) -> (Arc<Core>, std::path::PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home =
+            std::env::temp_dir().join(format!("t32-events-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(home.join(".trace32-agent")).unwrap();
+        std::fs::write(
+            home.join(".trace32-agent").join("config.json"),
+            serde_json::to_string_pretty(config).unwrap(),
+        )
+        .unwrap();
+        let cfg = crate::config::load(&|_| None, &home, &home).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        (Arc::new(Core::new(cfg, tx)), home)
+    }
+
+    fn set_session_model(core: &Core, sid: &str, model: Value) {
+        core.sessions
+            .lock()
+            .unwrap()
+            .insert(sid.to_string(), json!({"id": sid, "model": model}));
+    }
+
+    fn config_with_providers() -> Value {
+        json!({
+            "model": "g/x",
+            "mcp": {},
+            "provider": {
+                "g": {"options": {"baseURL": "http://g/v1", "apiKey": "gk"}},
+                "p": {
+                    "options": {"baseURL": " http://p/v1 ", "apiKey": " pk "},
+                    "models": {"m": {}}
+                },
+                "nokey": {"options": {"baseURL": "http://nk/v1"}},
+                "nobase": {"options": {"apiKey": "nb"}}
+            }
+        })
+    }
+
+    #[test]
+    fn resolve_effective_model_prefers_session_provider_and_falls_back() {
+        let (core, _home) = core_with_config("effective", &config_with_providers());
+        let settings = core.settings();
+
+        let eff = resolve_effective_model(&core, "missing", &settings);
+        assert_eq!(eff.label, "x");
+        assert_eq!(eff.model, "x");
+        assert_eq!(eff.base_url, "http://g/v1");
+        assert_eq!(eff.api_key, "gk");
+
+        set_session_model(
+            &core,
+            "sess-p",
+            json!({"providerID": " p ", "modelID": " m "}),
+        );
+        let eff = resolve_effective_model(&core, "sess-p", &settings);
+        assert_eq!(eff.label, "p/m");
+        assert_eq!(eff.model, "m");
+        assert_eq!(eff.base_url, "http://p/v1");
+        assert_eq!(eff.api_key, "pk");
+
+        set_session_model(
+            &core,
+            "sess-nokey",
+            json!({"providerID": "nokey", "modelID": "m"}),
+        );
+        let eff = resolve_effective_model(&core, "sess-nokey", &settings);
+        assert_eq!(eff.api_key, "none");
+        assert_eq!(eff.base_url, "http://nk/v1");
+
+        for (sid, model) in [
+            ("s-nobase", json!({"providerID": "nobase", "modelID": "m"})),
+            ("s-missing", json!({"providerID": "absent", "modelID": "m"})),
+            ("s-t32", json!({"providerID": "t32", "modelID": "trace32"})),
+            ("s-nomid", json!({"providerID": "p", "modelID": ""})),
+            ("s-badtypes", json!({"providerID": 5, "modelID": "m"})),
+        ] {
+            set_session_model(&core, sid, model);
+            let eff = resolve_effective_model(&core, sid, &settings);
+            assert_eq!(eff.model, "x", "{sid}");
+            assert_eq!(eff.base_url, "http://g/v1", "{sid}");
+            assert_eq!(eff.api_key, "gk", "{sid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_runtime_rebuilds_on_model_switch_and_key_change() {
+        let (core, home) = core_with_config("runtime-rebuild", &config_with_providers());
+        set_session_model(&core, "s1", json!({"providerID": "g", "modelID": "x"}));
+        let r1 = ensure_runtime(&core, "s1").await.unwrap();
+        assert_eq!(
+            r1.model_key,
+            crate::agent::model_key("x", "http://g/v1", "gk")
+        );
+        let r1_again = ensure_runtime(&core, "s1").await.unwrap();
+        assert!(Arc::ptr_eq(&r1, &r1_again), "模型未变应复用缓存 runtime");
+
+        set_session_model(&core, "s1", json!({"providerID": "p", "modelID": "m"}));
+        let r2 = ensure_runtime(&core, "s1").await.unwrap();
+        assert_ne!(r2.model_key, r1.model_key);
+        assert_eq!(
+            r2.model_key,
+            crate::agent::model_key("m", "http://p/v1", "pk")
+        );
+        assert!(!Arc::ptr_eq(&r2, &r1));
+
+        let mut cfg = crate::config_json::load_config_json(&home);
+        cfg.get_mut("provider").unwrap()["p"]["options"]["apiKey"] = json!("pk2");
+        crate::config_json::write_config_json(&home, &cfg).unwrap();
+        let r3 = ensure_runtime(&core, "s1").await.unwrap();
+        assert_eq!(
+            r3.model_key,
+            crate::agent::model_key("m", "http://p/v1", "pk2")
+        );
+        assert!(!Arc::ptr_eq(&r3, &r2));
+
+        set_session_model(
+            &core,
+            "s1",
+            json!({"providerID": "t32", "modelID": "trace32"}),
+        );
+        let r4 = ensure_runtime(&core, "s1").await.unwrap();
+        assert_eq!(
+            r4.model_key,
+            crate::agent::model_key("x", "http://g/v1", "gk")
+        );
     }
 }
