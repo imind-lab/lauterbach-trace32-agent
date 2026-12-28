@@ -5,7 +5,7 @@
     "": {
       "name": "lauterbach-trace32-agent",
     },
-    "tui/agent-tui/packages/core": {
+    "agent-tui/packages/core": {
       "name": "@opencode-ai/core",
       "version": "1.19.5",
       "dependencies": {
@@ -37,7 +37,7 @@
         "typescript": "catalog:",
       },
     },
-    "tui/agent-tui/packages/opencode": {
+    "agent-tui/packages/opencode": {
       "name": "opencode",
       "version": "1.19.5",
       "bin": {
@@ -67,7 +67,7 @@
         "typescript": "catalog:",
       },
     },
-    "tui/agent-tui/packages/plugin": {
+    "agent-tui/packages/plugin": {
       "name": "@opencode-ai/plugin",
       "version": "1.19.5",
       "dependencies": {
@@ -93,7 +93,7 @@
         "@opentui/solid",
       ],
     },
-    "tui/agent-tui/packages/sdk/js": {
+    "agent-tui/packages/sdk/js": {
       "name": "@opencode-ai/sdk",
       "version": "1.19.5",
       "dependencies": {
@@ -107,7 +107,7 @@
         "typescript": "catalog:",
       },
     },
-    "tui/agent-tui/packages/tui": {
+    "agent-tui/packages/tui": {
       "name": "@opencode-ai/tui",
       "version": "1.19.5",
       "dependencies": {
@@ -133,7 +133,7 @@
         "@typescript/native-preview": "catalog:",
       },
     },
-    "tui/agent-tui/packages/ui": {
+    "agent-tui/packages/ui": {
       "name": "@opencode-ai/ui",
       "version": "1.19.5",
     },
@@ -332,15 +332,15 @@
 
     "@npmcli/run-script": ["@npmcli/run-script@10.0.4", "", { "dependencies": { "@npmcli/node-gyp": "^5.0.0", "@npmcli/package-json": "^7.0.0", "@npmcli/promise-spawn": "^9.0.0", "node-gyp": "^12.1.0", "proc-log": "^6.0.0" } }, "sha512-mGUWr1uMnf0le2TwfOZY4SFxZGXGfm4Jtay/nwAa2FLNAKXUoUwaGwBMNH36UHPtinWfTSJ3nqFQr0091CxVGg=="],
 
-    "@opencode-ai/core": ["@opencode-ai/core@workspace:tui/agent-tui/packages/core"],
+    "@opencode-ai/core": ["@opencode-ai/core@workspace:agent-tui/packages/core"],
 
-    "@opencode-ai/plugin": ["@opencode-ai/plugin@workspace:tui/agent-tui/packages/plugin"],
+    "@opencode-ai/plugin": ["@opencode-ai/plugin@workspace:agent-tui/packages/plugin"],
 
-    "@opencode-ai/sdk": ["@opencode-ai/sdk@workspace:tui/agent-tui/packages/sdk/js"],
+    "@opencode-ai/sdk": ["@opencode-ai/sdk@workspace:agent-tui/packages/sdk/js"],
 
-    "@opencode-ai/tui": ["@opencode-ai/tui@workspace:tui/agent-tui/packages/tui"],
+    "@opencode-ai/tui": ["@opencode-ai/tui@workspace:agent-tui/packages/tui"],
 
-    "@opencode-ai/ui": ["@opencode-ai/ui@workspace:tui/agent-tui/packages/ui"],
+    "@opencode-ai/ui": ["@opencode-ai/ui@workspace:agent-tui/packages/ui"],
 
     "@opentelemetry/api": ["@opentelemetry/api@1.9.0", "", {}, "sha512-3giAOQvZiH5F9bMlMiv8+GSPMeqg0dbaeo58/0SlA9sxSqZhnUtxzX9/2FzyhS9sWQf5S0GJE0AKBrFqjpeYcg=="],
 
@@ -762,7 +762,7 @@
 
     "open": ["open@11.0.4", "", { "dependencies": { "default-browser": "^5.5.1", "define-lazy-prop": "^3.0.0", "is-in-ssh": "^1.0.0", "is-inside-container": "^1.0.0", "powershell-utils": "^0.2.1", "wsl-utils": "^1.0.0" } }, "sha512-++Zlftm0kVLPmzC06t6epuWmcRMDbI4z5P3NNX979WA/k23+NtSOynEGzsVfZwguKw2mi5umVgnBlJQMwRz4Pg=="],
 
-    "opencode": ["opencode@workspace:tui/agent-tui/packages/opencode"],
+    "opencode": ["opencode@workspace:agent-tui/packages/opencode"],
 
     "opentui-spinner": ["opentui-spinner@0.0.7", "", { "dependencies": { "cli-spinners": "^3.3.0" }, "peerDependencies": { "@opentui/core": "^0.3.4", "@opentui/react": "^0.3.4", "@opentui/solid": "^0.3.4", "typescript": "^5" }, "optionalPeers": ["@opentui/react", "@opentui/solid"] }, "sha512-nPzwAvJG+y9rVEwwHLHqbsMzLnIk2zw+F9LqwA7aYJvpM5gsrKC2rrGi36A+tZpA+1RnWxXeWEgVZMchnaH18Q=="],
 

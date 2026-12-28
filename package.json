@@ -4,12 +4,12 @@
   "packageManager": "bun@1.4.4",
   "workspaces": {
     "packages": [
-      "tui/agent-tui/packages/core",
-      "tui/agent-tui/packages/opencode",
-      "tui/agent-tui/packages/plugin",
-      "tui/agent-tui/packages/sdk/js",
-      "tui/agent-tui/packages/tui",
-      "tui/agent-tui/packages/ui"
+      "agent-tui/packages/core",
+      "agent-tui/packages/opencode",
+      "agent-tui/packages/plugin",
+      "agent-tui/packages/sdk/js",
+      "agent-tui/packages/tui",
+      "agent-tui/packages/ui"
     ],
     "catalog": {
       "@effect/opentelemetry": "4.0.0-beta.83",
