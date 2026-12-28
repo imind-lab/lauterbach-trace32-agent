@@ -3,6 +3,8 @@
 
 use serde_json::{Value, json};
 
+use super::SettingsView;
+
 use crate::direct::shape::{AGENT_ID, MCP_SERVER_NAME, PROJECT_ID, directory};
 
 /// `GET /path` — path info block used by the TUI.

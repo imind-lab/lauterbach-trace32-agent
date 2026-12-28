@@ -14,7 +14,7 @@ use crate::config::Config;
 use crate::config_json::{self, load_config_json};
 use crate::direct::shape::{AGENT_ID, MODEL_ID, PROVIDER_DISPLAY_NAME, PROVIDER_ID, now_ms};
 
-use super::Core;
+use super::{Core, SettingsView};
 
 fn non_empty_str(v: Option<&Value>) -> Option<&str> {
     v.and_then(Value::as_str).filter(|s| !s.is_empty())

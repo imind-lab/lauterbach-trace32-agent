@@ -8,6 +8,10 @@
 //! tables with std `Mutex` short critical sections — never held across an
 //! await. Lock acquisition order: `sessions` before `messages` (no path
 //! acquires them in the opposite order; future turn code must keep this).
+//!
+//! Task 2: 会话/消息/part 的访问走 `SessionStore` 视图，在飞回合走
+//! `RuntimeCache` 视图，事件走 `Events` 视图 —— `Core` 的字段已私有，本模块
+//! 不再直接 `.lock()`。锁仍在视图 impl 里，临界区长度与加锁顺序不变。
 
 use serde_json::{Value, json};
 
@@ -16,6 +20,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use super::providers;
+use super::{Events, RuntimeCache, SessionStore, SettingsView};
 use crate::direct::shape;
 use crate::direct::shape::{MODEL_ID, PROVIDER_ID};
 
@@ -81,8 +86,10 @@ fn extract_prompt_text(body: &Value) -> String {
 
 /// `GET /session` — all sessions, insertion/lexicographic order.
 pub fn session_list(core: &Core) -> (u16, Value) {
-    let sessions = core.sessions.lock().unwrap();
-    (200, Value::Array(sessions.values().cloned().collect()))
+    (
+        200,
+        Value::Array(core.session_list().into_iter().map(|(_, v)| v).collect()),
+    )
 }
 
 /// `POST /session` — create; duplicate id → 400. Emits session.created +
@@ -92,17 +99,8 @@ pub fn session_create(core: &Core, body: &Value) -> (u16, Value) {
         .get("id")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
-    let mut sessions = core.sessions.lock().unwrap();
     let sid = match raw_id {
-        Some(id) => {
-            if sessions.contains_key(id) {
-                return (
-                    400,
-                    json!({ "error": format!("session already exists: {id}") }),
-                );
-            }
-            id.to_string()
-        }
+        Some(id) => id.to_string(),
         None => shape::new_id("ses"),
     };
     let title = body
@@ -123,13 +121,13 @@ pub fn session_create(core: &Core, body: &Value) -> (u16, Value) {
     if let Some(model) = normalize_model(body.get("model")) {
         sess["model"] = model;
     }
-    sessions.insert(sid.clone(), sess.clone());
-    core.messages
-        .lock()
-        .unwrap()
-        .entry(sid.clone())
-        .or_default();
-    drop(sessions);
+    // 查重 + 插入 + 建空消息表在一次加锁里完成（`session_create` 视图方法）。
+    if core.session_create(&sid, &sess).is_none() {
+        return (
+            400,
+            json!({ "error": format!("session already exists: {sid}") }),
+        );
+    }
     core.publish(
         "session.created",
         json!({ "sessionID": sid, "info": sess.clone() }),
@@ -143,18 +141,16 @@ pub fn session_create(core: &Core, body: &Value) -> (u16, Value) {
 
 /// `GET /session/status` — `{sid: {"type":"idle"}}`.
 pub fn session_status(core: &Core) -> (u16, Value) {
-    let sessions = core.sessions.lock().unwrap();
     let mut out = serde_json::Map::new();
-    for sid in sessions.keys() {
-        out.insert(sid.clone(), json!({ "type": "idle" }));
+    for (sid, _sess) in core.session_list() {
+        out.insert(sid, json!({ "type": "idle" }));
     }
     (200, Value::Object(out))
 }
 
 /// `GET /session/<sid>` — the session (or a fresh shell if unknown).
 pub fn session_get(core: &Core, sid: &str) -> (u16, Value) {
-    let sessions = core.sessions.lock().unwrap();
-    let sess = sessions.get(sid).cloned().unwrap_or_else(|| {
+    let sess = core.session_get(sid).unwrap_or_else(|| {
         let mut s = shape::make_session(Some(sid), None);
         s["model"] = providers::default_model_pair_for(core);
         s
@@ -164,19 +160,15 @@ pub fn session_get(core: &Core, sid: &str) -> (u16, Value) {
 
 /// `PATCH /session/<sid>` — rename; unknown sid → 404 (FR-7.6).
 pub fn session_update(core: &Core, sid: &str, body: &Value) -> (u16, Value) {
-    let updated = {
-        let mut sessions = core.sessions.lock().unwrap();
-        let Some(sess) = sessions.get_mut(sid) else {
-            return (404, json!({ "error": "session not found" }));
-        };
-        if let Some(title) = body.get("title").and_then(|v| v.as_str()) {
-            let t = title.trim();
-            if !t.is_empty() {
-                sess["title"] = json!(t);
-            }
+    let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(updated) = core.session_update(sid, |sess| {
+        let t = title.trim();
+        if !t.is_empty() {
+            sess["title"] = json!(t);
         }
         sess["time"]["updated"] = json!(now_ms());
-        sess.clone()
+    }) else {
+        return (404, json!({ "error": "session not found" }));
     };
     core.publish(
         "session.updated",
@@ -189,18 +181,12 @@ pub fn session_update(core: &Core, sid: &str, body: &Value) -> (u16, Value) {
 /// Parts come from the part table, so streamed assistant parts survive
 /// re-hydration.
 pub fn session_messages(core: &Core, sid: &str) -> (u16, Value) {
-    let messages = core.messages.lock().unwrap();
-    let parts = core.parts.lock().unwrap();
-    let list = messages.get(sid).cloned().unwrap_or_default();
+    let list = core.messages_of(sid);
     let out: Vec<Value> = list
         .into_iter()
         .map(|info| {
             let pid = info.get("id").and_then(Value::as_str).unwrap_or("");
-            let ps = parts
-                .get(pid)
-                .map(|c| c.lock().unwrap().clone())
-                .unwrap_or_default();
-            json!({ "info": info, "parts": ps })
+            json!({ "info": info, "parts": core.parts_of(pid) })
         })
         .collect();
     (200, Value::Array(out))
@@ -223,20 +209,22 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
     let model_override = normalize_model(body.get("model"));
     if let Some(model) = &model_override {
         providers::persist_default_if_unconfigured(core, model);
-        let updated_info = {
-            let mut sessions = core.sessions.lock().unwrap();
-            let sess = sessions.entry(sid.to_string()).or_insert_with(|| {
+        let updated_info = core.session_ensure_and_update(
+            sid,
+            || {
                 let mut s = shape::make_session(Some(sid), None);
                 s["model"] = providers::default_model_pair_for(core);
                 s
-            });
-            let changed = sess.get("model") != Some(model);
-            if changed {
-                sess["model"] = model.clone();
-                sess["time"]["updated"] = json!(now_ms());
-            }
-            changed.then(|| sess.clone())
-        };
+            },
+            |sess| {
+                let changed = sess.get("model") != Some(model);
+                if changed {
+                    sess["model"] = model.clone();
+                    sess["time"]["updated"] = json!(now_ms());
+                }
+                changed.then(|| sess.clone())
+            },
+        );
         if let Some(info) = updated_info {
             core.publish("session.updated", json!({ "sessionID": sid, "info": info }));
         }
@@ -255,14 +243,11 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
         core.publish("session.idle", json!({ "sessionID": sid }));
         return (200, json!({ "ok": true }));
     }
-    {
-        let mut sessions = core.sessions.lock().unwrap();
-        sessions.entry(sid.to_string()).or_insert_with(|| {
-            let mut s = shape::make_session(Some(sid), None);
-            s["model"] = providers::default_model_pair_for(core);
-            s
-        });
-    }
+    core.session_ensure(sid, || {
+        let mut s = shape::make_session(Some(sid), None);
+        s["model"] = providers::default_model_pair_for(core);
+        s
+    });
 
     let user_id = shape::new_id("msg");
     let now = now_ms();
@@ -285,14 +270,9 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
     });
 
     // 消息记录 info-only；parts 走 part 表。
-    core.messages
-        .lock()
-        .unwrap()
-        .entry(sid.to_string())
-        .or_default()
-        .push(user_info.clone());
-    core.parts.lock().unwrap().insert(
-        user_id.clone(),
+    core.message_append(sid, user_info.clone());
+    core.part_insert(
+        &user_id,
         Arc::new(std::sync::Mutex::new(vec![part.clone()])),
     );
 
@@ -301,33 +281,26 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
 
     // First prompt names the session (first line, 30 chars) when it still
     // carries the placeholder title.
-    let info = {
-        let mut sessions = core.sessions.lock().unwrap();
-        sessions.get_mut(sid).map(|sess| {
-            let title = sess.get("title").and_then(|v| v.as_str()).unwrap_or("");
-            let placeholder = title.is_empty() || title == DEFAULT_TITLE;
-            if placeholder {
-                let t = title_from_text(&text, 30);
-                if !t.is_empty() {
-                    sess["title"] = json!(t);
-                }
+    let info = core.session_update(sid, |sess| {
+        let title = sess.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let placeholder = title.is_empty() || title == DEFAULT_TITLE;
+        if placeholder {
+            let t = title_from_text(&text, 30);
+            if !t.is_empty() {
+                sess["title"] = json!(t);
             }
-            sess["time"]["updated"] = json!(now_ms());
-            sess.clone()
-        })
-    };
+        }
+        sess["time"]["updated"] = json!(now_ms());
+    });
     core.publish("session.updated", json!({ "sessionID": sid, "info": info }));
 
     // 在飞回合：回显但不 spawn（stderr 是审计通道，TUI 侧落 direct.log）。
-    {
-        let running = core.running.lock().unwrap();
-        if running.contains_key(sid) {
-            eprintln!("[direct] turn busy {sid}");
-            return (200, user_info);
-        }
+    if core.running_contains(sid) {
+        eprintln!("[direct] turn busy {sid}");
+        return (200, user_info);
     }
     let token = CancellationToken::new();
-    core.running.lock().unwrap().insert(sid.to_string(), token);
+    core.running_insert(sid, token);
     tokio::spawn(crate::agent::events::run_turn(
         core.clone(),
         sid.to_string(),
@@ -342,14 +315,10 @@ pub fn session_switch_model(core: &Core, sid: &str, body: &Value) -> (u16, Value
     let model = normalize_model(body.get("model"))
         .unwrap_or_else(|| json!({ "providerID": PROVIDER_ID, "modelID": MODEL_ID }));
     providers::persist_default_if_unconfigured(core, &model);
-    let existing = {
-        let mut sessions = core.sessions.lock().unwrap();
-        sessions.get_mut(sid).map(|sess| {
-            sess["model"] = model.clone();
-            sess["time"]["updated"] = json!(now_ms());
-            sess.clone()
-        })
-    };
+    let existing = core.session_update(sid, |sess| {
+        sess["model"] = model.clone();
+        sess["time"]["updated"] = json!(now_ms());
+    });
     if let Some(sess) = existing {
         core.publish(
             "session.updated",
@@ -366,16 +335,7 @@ pub fn session_switch_model(core: &Core, sid: &str, body: &Value) -> (u16, Value
 /// finishes with its own aborted-message contract; no turn → idempotent
 /// `aborted:false`.
 pub fn session_abort(core: &Core, sid: &str) -> (u16, Value) {
-    let cancelled = core
-        .running
-        .lock()
-        .unwrap()
-        .get(sid)
-        .map(|t| {
-            t.cancel();
-            true
-        })
-        .unwrap_or(false);
+    let cancelled = core.running_cancel(sid).is_some();
     (200, json!({ "ok": true, "aborted": cancelled }))
 }
 

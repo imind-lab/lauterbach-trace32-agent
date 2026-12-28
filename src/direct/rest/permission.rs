@@ -2,25 +2,25 @@
 //!
 //! Task 8: replies land on the pending oneshot (the `HitlHandler` awaiting in
 //! `decide`); unknown rids stay tolerant (200, normalized reply). The list
-//! shows live pending requests from `Core::pending_perm_meta` so the TUI can
+//! shows live pending requests from the `Approvals` view so the TUI can
 //! repopulate after a reconnect. `permission.replied` is published by the
 //! handler side, never here — so the
 //! card is taken down even on timeout.
+//!
+//! Task 2: 状态访问走 `Approvals` 视图（待批表由审批模块写、REST 层读），
+//! 不再直接 `.lock()` `Core` 的私有字段。
 
 use serde_json::{Value, json};
 
 use crate::direct::shape;
 use crate::safety::hitl::{Reply, parse_reply};
 
+use super::Approvals;
 use super::Core;
 
 /// `GET /permission` — envelope with the live pending requests (IF-9).
 pub fn permission_list(core: &Core) -> (u16, Value) {
-    let metas = core.pending_perm_meta.lock().unwrap();
-    (
-        200,
-        shape::envelope(json!(metas.values().cloned().collect::<Vec<_>>())),
-    )
+    (200, shape::envelope(json!(core.pending_perm_meta_list())))
 }
 
 /// `POST /permission/<rid>[/reply]` — land a decision on the pending oneshot.
@@ -39,18 +39,15 @@ pub fn permission_reply(core: &Core, rid: &str, body: &Value) -> (u16, Value) {
     };
     // Land the reply if the request is still pending; a stale/late reply is
     // acknowledged but ignored (the handler already timed out and cleaned up).
-    let landed = {
-        let mut pending = core.pending_perm.lock().unwrap();
-        match pending.remove(rid) {
-            Some(tx) => {
-                let _ = tx.send(reply.to_string());
-                true
-            }
-            None => false,
+    let landed = match core.pending_perm_take(rid) {
+        Some(tx) => {
+            let _ = tx.send(reply.to_string());
+            true
         }
+        None => false,
     };
     if landed {
-        core.pending_perm_meta.lock().unwrap().remove(rid);
+        core.pending_perm_meta_take(rid);
     }
     (200, json!({ "ok": true, "reply": reply }))
 }

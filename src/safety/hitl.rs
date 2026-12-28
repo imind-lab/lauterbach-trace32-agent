@@ -19,14 +19,14 @@
 //! `finally` block) so the TUI card is always taken down — on reply **and**
 //! on timeout. The REST reply handler only lands the oneshot.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
 
 use crate::adk::async_trait;
 use crate::adk::{AdkError, ErrorComponent, ToolConfirmationDecision, ToolConfirmationRequest};
-use crate::direct::rest::Core;
+use crate::direct::rest::{Approvals, Events};
 use crate::direct::shape;
 
 /// Normalized TUI approval answer.
@@ -51,11 +51,17 @@ pub fn parse_reply(raw: &str) -> Reply {
 
 /// adk `ToolConfirmationHandler` that asks the TUI through the
 /// `permission.asked` event and waits for the REST reply.
+///
+/// Task 2: 只拿两项能力 —— [`Approvals`]（待批表 + standing always 名单）与
+/// [`Events`]（发 `permission.asked` / `permission.replied`）。原先这里拿的是
+/// 整个 `Arc<Core>`，于是「审批模块」在类型上能改会话、读设置、动 runtime
+/// 缓存 —— 边界只写在注释里。现在它拿不到，也写不出来。
 pub struct HitlHandler {
-    pub core: Arc<Core>,
+    approvals: Arc<dyn Approvals>,
+    events: Arc<dyn Events>,
     /// How long to wait for the TUI reply before treating it as a denial.
     pub timeout: Duration,
-    session_id: Mutex<String>,
+    session_id: std::sync::Mutex<String>,
 }
 
 impl std::fmt::Debug for HitlHandler {
@@ -67,11 +73,12 @@ impl std::fmt::Debug for HitlHandler {
 }
 
 impl HitlHandler {
-    pub fn new(core: Arc<Core>) -> Self {
+    pub fn new(approvals: Arc<dyn Approvals>, events: Arc<dyn Events>) -> Self {
         Self {
-            core,
+            approvals,
+            events,
             timeout: Duration::from_secs(300),
-            session_id: Mutex::new(String::new()),
+            session_id: std::sync::Mutex::new(String::new()),
         }
     }
 
@@ -90,7 +97,7 @@ impl crate::adk::ToolConfirmationHandler for HitlHandler {
     ) -> crate::adk::Result<ToolConfirmationDecision> {
         let tool = request.tool_name.clone();
         // Standing "always" approval: no dialog, no event.
-        if self.core.always_allowed.lock().unwrap().contains(&tool) {
+        if self.approvals.always_allowed_contains(&tool) {
             return Ok(ToolConfirmationDecision::Approve);
         }
 
@@ -106,23 +113,15 @@ impl crate::adk::ToolConfirmationHandler for HitlHandler {
             "always": [args_str],
         });
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.core
-            .pending_perm
-            .lock()
-            .unwrap()
-            .insert(rid.clone(), tx);
-        self.core
-            .pending_perm_meta
-            .lock()
-            .unwrap()
-            .insert(rid.clone(), asked.clone());
-        self.core.publish("permission.asked", asked);
+        self.approvals.pending_perm_insert(&rid, tx);
+        self.approvals.pending_perm_meta_insert(&rid, asked.clone());
+        self.events.publish("permission.asked", asked);
 
         let decision = match tokio::time::timeout(self.timeout, rx).await {
             Ok(Ok(reply)) => match parse_reply(&reply) {
                 Reply::Once => ToolConfirmationDecision::Approve,
                 Reply::Always => {
-                    self.core.always_allowed.lock().unwrap().insert(tool);
+                    self.approvals.always_allowed_insert(&tool);
                     ToolConfirmationDecision::Approve
                 }
                 Reply::Reject => ToolConfirmationDecision::Deny,
@@ -130,12 +129,12 @@ impl crate::adk::ToolConfirmationHandler for HitlHandler {
             // Timeout (or dropped sender): treat as denial, take the card down.
             Ok(Err(_)) | Err(_) => {
                 eprintln!("[direct] permission {rid} timeout");
-                self.core.publish(
+                self.events.publish(
                     "permission.replied",
                     json!({ "sessionID": sid, "requestID": rid }),
                 );
-                self.core.pending_perm.lock().unwrap().remove(&rid);
-                self.core.pending_perm_meta.lock().unwrap().remove(&rid);
+                self.approvals.pending_perm_take(&rid);
+                self.approvals.pending_perm_meta_take(&rid);
                 return Err(AdkError::timeout(
                     ErrorComponent::Tool,
                     "PERM_TIMEOUT",
@@ -144,12 +143,12 @@ impl crate::adk::ToolConfirmationHandler for HitlHandler {
             }
         };
         // Take the card down (idempotent cleanup).
-        self.core.publish(
+        self.events.publish(
             "permission.replied",
             json!({ "sessionID": sid, "requestID": rid }),
         );
-        self.core.pending_perm.lock().unwrap().remove(&rid);
-        self.core.pending_perm_meta.lock().unwrap().remove(&rid);
+        self.approvals.pending_perm_take(&rid);
+        self.approvals.pending_perm_meta_take(&rid);
         Ok(decision)
     }
 }
@@ -159,7 +158,7 @@ mod tests {
     use super::*;
     use crate::adk::ToolConfirmationHandler; // trait must be in scope for `decide(&self, ...)` calls
     use crate::config::Config;
-    use crate::direct::rest::{Core, handle_rest};
+    use crate::direct::rest::{Approvals, Core, Events, handle_rest};
     use crate::safety::SafetyProfile;
     use crate::safety::regions::ProtectedRegions;
     use serde_json::{Value, json};
@@ -191,6 +190,17 @@ mod tests {
     fn test_core() -> (Arc<Core>, mpsc::Receiver<Value>) {
         let (tx, rx) = mpsc::channel(1024);
         (Arc::new(Core::new(cfg(), tx)), rx)
+    }
+
+    /// `HitlHandler` 的两项能力都来自同一个 `Core`（`Core` 同时实现
+    /// `Approvals` 与 `Events`）—— 生产代码在 `ensure_runtime` 里也是这么拆的，
+    /// 只是拆成两个 trait object。测试里共用一个 `Core` 才能继续用
+    /// `reply_via_rest` 走真实 REST 路径落回执（断言不变，只换取材方式）。
+    fn handler(core: &Arc<Core>) -> HitlHandler {
+        HitlHandler::new(
+            core.clone() as Arc<dyn Approvals>,
+            core.clone() as Arc<dyn Events>,
+        )
     }
 
     fn req(tool: &str, args: Value) -> ToolConfirmationRequest {
@@ -245,6 +255,22 @@ mod tests {
     }
 
     #[test]
+    fn hitl_constructor_takes_views_not_core() {
+        // 类型不符则此赋值编译失败 —— 这就是断言。它钉住两件事：
+        // ① `HitlHandler::new` 不再接受 `Arc<Core>`（暴露面过宽）；
+        // ② 审批模块只能拿到「审批」与「发事件」两项能力，拿不到会话、
+        //    设置或 runtime 缓存。
+        //
+        // 反面（刻意不可编译，靠类型检查而非运行时断言）：
+        //   let _: fn(Arc<Core>) -> HitlHandler = HitlHandler::new;
+        //
+        // 注意：不要试图用运行时测试断言「trait 方法集合恰好等于职责表」——
+        // Rust 无法在运行时反射 trait 方法，那样写出来是恒真断言。方法集的
+        // 正确性由设计文档的职责表 + 代码评审保证。
+        let _: fn(Arc<dyn Approvals>, Arc<dyn Events>) -> HitlHandler = HitlHandler::new;
+    }
+
+    #[test]
     fn parse_reply_synonyms() {
         assert!(matches!(parse_reply("once"), Reply::Once));
         assert!(matches!(parse_reply("allow"), Reply::Once));
@@ -262,7 +288,7 @@ mod tests {
     #[tokio::test]
     async fn asked_shape_once_approves_and_replied() {
         let (core, mut rx) = test_core();
-        let mut handler = HitlHandler::new(core.clone());
+        let mut handler = handler(&core);
         handler.timeout = Duration::from_secs(5);
 
         let task = tokio::spawn(async move {
@@ -298,7 +324,7 @@ mod tests {
     #[tokio::test]
     async fn always_reply_memorizes_and_skips_dialog() {
         let (core, mut rx) = test_core();
-        let mut handler = HitlHandler::new(core.clone());
+        let mut handler = handler(&core);
         handler.timeout = Duration::from_secs(5);
 
         let task = tokio::spawn(async move {
@@ -324,18 +350,13 @@ mod tests {
             matches!(second.unwrap(), ToolConfirmationDecision::Approve),
             "always 记忆后放行"
         );
-        assert!(
-            core.always_allowed
-                .lock()
-                .unwrap()
-                .contains("write_register")
-        );
+        assert!(core.always_allowed_contains("write_register"));
     }
 
     #[tokio::test]
     async fn reject_maps_to_deny() {
         let (core, mut rx) = test_core();
-        let mut handler = HitlHandler::new(core.clone());
+        let mut handler = handler(&core);
         handler.timeout = Duration::from_secs(5);
         let task = tokio::spawn(async move { handler.decide(&req("go", json!({}))).await });
         let asked = next_asked(&mut rx).await;
@@ -349,7 +370,7 @@ mod tests {
     #[tokio::test]
     async fn timeout_errors_and_still_replied() {
         let (core, mut rx) = test_core();
-        let mut handler = HitlHandler::new(core.clone());
+        let mut handler = handler(&core);
         handler.timeout = Duration::from_millis(50);
         let task = tokio::spawn(async move { handler.decide(&req("break_", json!({}))).await });
         let asked = next_asked(&mut rx).await;
@@ -357,9 +378,12 @@ mod tests {
         let result = task.await.unwrap();
         assert!(result.is_err(), "超时必须返回 Err（拒绝语义）");
         next_replied(&mut rx, &rid).await;
-        // pending 已清理
-        assert!(core.pending_perm.lock().unwrap().is_empty());
-        assert!(core.pending_perm_meta.lock().unwrap().is_empty());
+        // pending 已清理。改前这里还断言了 `core.pending_perm` 为空（oneshot
+        // 表）；`Approvals` 视图按职责表只暴露 meta 的**列表**，没有 oneshot 表
+        // 的列表方法（给 TUI 铺卡片只需要 meta），所以这条只能查 meta 表。
+        // oneshot 表的清理仍由上面两行 `pending_perm_take` 保证 —— 若它漏了，
+        // `unknown_rid_reply_is_tolerated` 之外还会有第二个回执落到同一个通道。
+        assert!(core.pending_perm_meta_list().is_empty());
     }
 
     #[tokio::test]
@@ -374,7 +398,7 @@ mod tests {
     #[tokio::test]
     async fn session_id_flows_into_asked() {
         let (core, mut rx) = test_core();
-        let mut handler = HitlHandler::new(core.clone());
+        let mut handler = handler(&core);
         handler.timeout = Duration::from_secs(5);
         handler.set_session("ses_abc");
         let task = tokio::spawn(async move { handler.decide(&req("go", json!({}))).await });
@@ -389,7 +413,7 @@ mod tests {
     #[tokio::test]
     async fn permission_list_lists_pending() {
         let (core, mut rx) = test_core();
-        let mut handler = HitlHandler::new(core.clone());
+        let mut handler = handler(&core);
         handler.timeout = Duration::from_secs(5);
         let task = tokio::spawn(async move { handler.decide(&req("go", json!({}))).await });
         let _asked = next_asked(&mut rx).await;

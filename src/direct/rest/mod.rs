@@ -11,89 +11,21 @@
 //! channel, so a single FIFO guarantees events land before the reply that
 //! caused them. std Mutexes guard the tables with short critical sections —
 //! never held across an await.
+//!
+//! Backend Modularization Task 2: `Core` 的定义与五个能力视图搬到了 `state`
+//! （字段全部私有，跨模块访问必须走视图 trait）；本文件只剩路由。
 
 pub mod misc;
 pub mod permission;
 pub mod providers;
 pub mod sessions;
+pub mod state;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use tokio_util::sync::CancellationToken;
-
-use crate::direct::shape;
-
-/// Shared in-memory backend state (M1: no persistence; M3: settings-driven
-/// agent). `parts` is the M3 part table (Task 7/10 populate it; no disk
-/// persistence in M3) — keyed by message id, each message owning an
-/// inner `Arc<Mutex<Vec>>` cell so a `PartStream` can hold it by handle.
-/// `tx` carries every wire frame the pump writes. `agents` caches one
-/// `AgentRuntime` per sid; `running` tracks the in-flight turn per sid with
-/// its cancellation token (both Task 10).
-pub struct Core {
-    settings: std::sync::RwLock<crate::config::Config>,
-    pub sessions: Mutex<BTreeMap<String, Value>>,
-    pub messages: Mutex<BTreeMap<String, Vec<Value>>>,
-    pub parts: Mutex<BTreeMap<String, Arc<Mutex<Vec<Value>>>>>,
-    pub tx: tokio::sync::mpsc::Sender<Value>,
-    /// Pending HITL approvals: rid → oneshot the TUI reply lands on (Task 8).
-    pub pending_perm: Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>,
-    /// rid → the `permission.asked` payload (for the reply envelope/list).
-    pub pending_perm_meta: Mutex<HashMap<String, Value>>,
-    /// Tool names the user "always" approved (session-lifetime memory).
-    pub always_allowed: Mutex<BTreeSet<String>>,
-    /// Lazily assembled agent runtimes, cached per session (Task 10).
-    pub agents: Mutex<BTreeMap<String, Arc<crate::agent::AgentRuntime>>>,
-    /// In-flight turns: sid → cancellation token (Task 10).
-    pub running: Mutex<BTreeMap<String, CancellationToken>>,
-}
-
-impl Core {
-    pub fn new(settings: crate::config::Config, tx: tokio::sync::mpsc::Sender<Value>) -> Self {
-        Self {
-            pending_perm: Mutex::new(HashMap::new()),
-            pending_perm_meta: Mutex::new(HashMap::new()),
-            always_allowed: Mutex::new(BTreeSet::new()),
-            settings: std::sync::RwLock::new(settings),
-            sessions: Mutex::new(BTreeMap::new()),
-            messages: Mutex::new(BTreeMap::new()),
-            parts: Mutex::new(BTreeMap::new()),
-            agents: Mutex::new(BTreeMap::new()),
-            running: Mutex::new(BTreeMap::new()),
-            tx,
-        }
-    }
-
-    /// 当前设置快照（`/connect` 等写盘后由 `reload_settings` 更新）。
-    pub fn settings(&self) -> crate::config::Config {
-        self.settings
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    /// 重新按当前环境变量/文件链加载配置（写 config.json 后调用）。
-    pub fn reload_settings(&self) {
-        let cur = self.settings();
-        match crate::config::load(&|k| std::env::var(k).ok(), &cur.cwd, &cur.home) {
-            Ok(next) => {
-                *self.settings.write().unwrap_or_else(|e| e.into_inner()) = next;
-            }
-            Err(e) => eprintln!("[direct] 重新加载配置失败: {e}"),
-        }
-    }
-
-    /// Queue a v1 event as a full wire frame (`{"kind":"event","frame":…}`).
-    /// Failed sends are ignored: after the pump exits there is no consumer and
-    /// the process shuts down anyway.
-    pub fn publish(&self, etype: &str, data: Value) {
-        let frame = json!({ "kind": "event", "frame": shape::legacy_frame(etype, data) });
-        let _ = self.tx.try_send(frame);
-    }
-}
+pub use state::{AgentSlot, Approvals, Core, Events, RuntimeCache, SessionStore, SettingsView};
 
 /// 一条路由的响应契约。`MustBeValidV1` 是 CLAUDE.md「REST 形状红线」：TUI
 /// bootstrap 用 `throwOnError` 调这些端点，任一非 2xx 直接致命退出，所以它们
@@ -408,6 +340,8 @@ mod tests {
 
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    use tokio_util::sync::CancellationToken;
 
     use crate::config::Config;
     use crate::safety::SafetyProfile;
@@ -777,8 +711,8 @@ mod tests {
         let (_, msgs) =
             handle_rest(&c, "GET", "/session/ses_m/message", &json!({}), &json!({})).await;
         assert_eq!(msgs.as_array().unwrap().len(), 0);
-        assert!(c.agents.lock().unwrap().is_empty(), "不得建 agent");
-        assert!(c.running.lock().unwrap().is_empty(), "不得 spawn 回合");
+        assert!(c.agent_all().is_empty(), "不得建 agent");
+        assert_eq!(c.running_len(), 0, "不得 spawn 回合");
     }
 
     /// 同一会话已有在飞回合：仍回显 user 消息，但不再 spawn 第二个回合
@@ -786,10 +720,7 @@ mod tests {
     #[tokio::test]
     async fn prompt_twice_busy_does_not_spawn_second_turn() {
         let (c, _rx) = core_with_rx(cfg(Some("probe-model"), "openai"));
-        c.running
-            .lock()
-            .unwrap()
-            .insert("ses_b".to_string(), CancellationToken::new());
+        c.running_insert("ses_b", CancellationToken::new());
         for _ in 0..2 {
             let (st, b) = handle_rest(
                 &c,
@@ -802,11 +733,7 @@ mod tests {
             assert_eq!(st, 200);
             assert_eq!(b["role"], "user", "busy 时仍回显 user 消息");
         }
-        assert_eq!(
-            c.running.lock().unwrap().len(),
-            1,
-            "busy 时不得 spawn 第二个回合"
-        );
+        assert_eq!(c.running_len(), 1, "busy 时不得 spawn 第二个回合");
         let (_, msgs) =
             handle_rest(&c, "GET", "/session/ses_b/message", &json!({}), &json!({})).await;
         let arr = msgs.as_array().unwrap();
@@ -826,10 +753,7 @@ mod tests {
         assert_eq!(b["aborted"], false);
 
         let tok = CancellationToken::new();
-        c.running
-            .lock()
-            .unwrap()
-            .insert("ses_y".to_string(), tok.clone());
+        c.running_insert("ses_y", tok.clone());
         let (st, b) = handle_rest(&c, "POST", "/session/ses_y/abort", &json!({}), &json!({})).await;
         assert_eq!(st, 200);
         assert_eq!(b["aborted"], true);
@@ -1257,7 +1181,7 @@ mod tests {
 
         // 阻止真正 spawn 回合（busy guard）：只验证模型落盘/更新/事件与回显。
         let tok = CancellationToken::new();
-        c.running.lock().unwrap().insert("ses_p".to_string(), tok);
+        c.running_insert("ses_p", tok);
         let (st, b) = handle_rest(
             &c,
             "POST",
@@ -1270,7 +1194,7 @@ mod tests {
         assert_eq!(b["role"], "user");
         assert_eq!(b["model"], json!({"providerID": "p", "modelID": "m"}));
         assert_eq!(read_cfg(&home)["model"], "p/m");
-        let sess = c.sessions.lock().unwrap().get("ses_p").cloned().unwrap();
+        let sess = c.session_get("ses_p").unwrap();
         assert_eq!(sess["model"], json!({"providerID": "p", "modelID": "m"}));
         let mut saw_updated = false;
         while let Ok(frame) = rx.try_recv() {

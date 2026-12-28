@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use crate::direct::protocol;
-use crate::direct::rest::{Core, handle_rest};
+use crate::direct::rest::{Core, Events, RuntimeCache, SessionStore, handle_rest};
 use crate::direct::shape;
 
 #[cfg(unix)]
@@ -241,14 +241,11 @@ pub async fn run_server() -> i32 {
         "kind": "event",
         "frame": shape::legacy_frame("server.connected", json!({})),
     }));
-    {
-        let sessions = core.sessions.lock().unwrap();
-        for sess in sessions.values() {
-            writer.write(&json!({
-                "kind": "event",
-                "frame": shape::legacy_frame("session.updated", json!({ "info": sess })),
-            }));
-        }
+    for (_sid, sess) in core.session_list() {
+        writer.write(&json!({
+            "kind": "event",
+            "frame": shape::legacy_frame("session.updated", json!({ "info": sess })),
+        }));
     }
 
     // Event pump: the single writer for everything after the handshake. A
@@ -294,15 +291,10 @@ pub async fn run_server() -> i32 {
     // finishes its own aborted-message contract via the token's `select!`
     // branch), then close every tool connection. The pump drains whatever the
     // turns still publish; the process exits right after.
-    {
-        let running = core.running.lock().unwrap();
-        for (sid, t) in running.iter() {
-            eprintln!("[direct] shutdown: cancel turn {sid}");
-            t.cancel();
-        }
-    }
-    let runtimes: Vec<Arc<crate::agent::AgentRuntime>> =
-        core.agents.lock().unwrap().values().cloned().collect();
+    // 取消在飞回合（每条 `[direct] shutdown: cancel turn {sid}` 审计行由视图
+    // 在锁内逐个打，与原来逐条 eprintln 的顺序一致），然后关掉每个 toolset。
+    core.running_cancel_all();
+    let runtimes: Vec<Arc<crate::agent::AgentRuntime>> = core.agent_all();
     for rt in &runtimes {
         rt.close_all().await;
     }

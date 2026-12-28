@@ -39,6 +39,7 @@ use crate::adk::futures::StreamExt;
 use crate::adk::session::CreateRequest;
 use crate::adk::{Content, Event};
 use crate::direct::rest::Core;
+use crate::direct::rest::{AgentSlot, Events, RuntimeCache, SessionStore, SettingsView};
 use crate::direct::shape;
 use crate::direct::translate::{
     PartStream, Publish, ToolPairing, clean_output, finished_state, tool_state_running,
@@ -244,20 +245,16 @@ fn text_of(part: &Value) -> &str {
 
 /// The session's model selection (`{providerID, modelID}`), if any.
 fn session_model(core: &Core, sid: &str) -> Option<Value> {
-    let sessions = core.sessions.lock().unwrap();
-    sessions.get(sid).and_then(|s| s.get("model")).cloned()
+    core.session_model(sid)
 }
 
 /// Advance `session.time.updated` and publish `session.updated` (the TUI
 /// treats a stale session timestamp as "QUEUED" residue).
 fn touch_session(core: &Core, sid: &str) {
-    let info = {
-        let mut sessions = core.sessions.lock().unwrap();
-        let Some(sess) = sessions.get_mut(sid) else {
-            return;
-        };
+    let Some(info) = core.session_update(sid, |sess| {
         sess["time"]["updated"] = json!(shape::now_ms());
-        sess.clone()
+    }) else {
+        return;
     };
     core.publish("session.updated", json!({ "sessionID": sid, "info": info }));
 }
@@ -268,13 +265,7 @@ fn touch_session(core: &Core, sid: &str) {
 /// a message stuck in the unfinished render state.
 fn writeback_message(core: &Core, sid: &str, asst: &Value) {
     let id = asst.get("id").and_then(Value::as_str).unwrap_or("");
-    let mut msgs = core.messages.lock().unwrap();
-    if let Some(list) = msgs.get_mut(sid)
-        && let Some(last) = list.last_mut()
-        && last.get("id").and_then(Value::as_str) == Some(id)
-    {
-        *last = asst.clone();
-    }
+    core.message_replace_last(sid, id, asst);
 }
 
 /// Mutate the placeholder part in the parts table and publish the update
@@ -443,17 +434,13 @@ async fn ensure_runtime(
     let effective = resolve_effective_model(core, sid, &settings);
     let desired_key =
         crate::agent::model_key(&effective.model, &effective.base_url, &effective.api_key);
-    {
-        let agents = core.agents.lock().unwrap();
-        if let Some(rt) = agents.get(sid)
-            && rt.model_key == desired_key
-        {
-            return Ok(rt.clone());
-        }
-    }
-    let old = { core.agents.lock().unwrap().remove(sid) };
-    if let Some(old) = old {
-        old.close_all().await;
+    // 缓存命中直接返回；未命中（或模型指纹变了）则拿到旧 runtime 交给下面
+    // 关闭重建 —— `close_all` 要 await，不能在持锁期间做，所以「取」与
+    // 「存」是两次视图调用。
+    match core.agent_take(sid, &desired_key) {
+        AgentSlot::Hit(rt) => return Ok(rt),
+        AgentSlot::Miss(Some(old)) => old.close_all().await,
+        AgentSlot::Miss(None) => {}
     }
     let mut servers =
         crate::mcp::config::parse_servers_with_home(&settings.servers, &settings.home)
@@ -461,7 +448,11 @@ async fn ensure_runtime(
     crate::mcp::config::apply_connection_env_defaults(&mut servers, &settings);
     let toolsets = crate::mcp::registry::connect_servers(&servers).await?;
     let policy = Arc::new(TierPolicy::new(settings.profile, settings.regions.clone()));
-    let hitl = Arc::new(HitlHandler::new(core.clone()));
+    // 审批模块只拿它真正需要的两项能力（Task 2）：待批表 + 发事件。
+    let hitl = Arc::new(HitlHandler::new(
+        core.clone() as Arc<dyn crate::direct::rest::Approvals>,
+        core.clone() as Arc<dyn Events>,
+    ));
     let mut effective_settings = settings;
     effective_settings.model = Some(effective.model.clone());
     effective_settings.openai_base_url = effective.base_url.clone();
@@ -473,20 +464,12 @@ async fn ensure_runtime(
         hitl,
         // The turn's own token: adk snapshots it at build time, so without this
         // a cancel would only drop our future while the tool call ran on.
-        core.running
-            .lock()
-            .unwrap()
-            .get(sid)
-            .cloned()
-            .unwrap_or_default(),
+        core.running_token(sid).unwrap_or_default(),
     )
     .map_err(|e| format!("agent 装配失败：{e}"))?;
     eprintln!("[direct] 会话模型 → {}", effective.label);
     let rt = Arc::new(rt);
-    core.agents
-        .lock()
-        .unwrap()
-        .insert(sid.to_string(), rt.clone());
+    core.agent_insert(sid, rt.clone());
     Ok(rt)
 }
 
@@ -592,9 +575,9 @@ fn consume_event(
 /// every path (normal / error / cancelled / startup failure) with the shared
 /// contract. Cleans up the `running` entry for `sid` on exit.
 pub async fn run_turn(core: Arc<Core>, sid: String, text: String) {
-    let token = core.running.lock().unwrap().get(&sid).cloned();
+    let token = core.running_token(&sid);
     run_turn_inner(&core, &sid, &text, token).await;
-    core.running.lock().unwrap().remove(&sid);
+    core.running_remove(&sid);
 }
 
 async fn run_turn_inner(core: &Arc<Core>, sid: &str, text: &str, token: Option<CancellationToken>) {
@@ -622,12 +605,7 @@ async fn run_turn_inner(core: &Arc<Core>, sid: &str, text: &str, token: Option<C
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    core.messages
-        .lock()
-        .unwrap()
-        .entry(sid.to_string())
-        .or_default()
-        .push(asst.clone());
+    core.message_append(sid, asst.clone());
     core.publish("message.updated", json!({ "info": asst.clone() }));
     core.publish(
         "session.status",
@@ -637,10 +615,7 @@ async fn run_turn_inner(core: &Arc<Core>, sid: &str, text: &str, token: Option<C
     // 2. placeholder: appended to the part table directly, then registered
     //    with the stream so first real content retires it.
     let cell: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-    core.parts
-        .lock()
-        .unwrap()
-        .insert(msg_id.clone(), cell.clone());
+    core.part_insert(&msg_id, cell.clone());
     let publish = {
         let core = core.clone();
         Arc::new(move |t: &str, d: Value| core.publish(t, d)) as Publish
@@ -1109,10 +1084,7 @@ mod tests {
     }
 
     fn set_session_model(core: &Core, sid: &str, model: Value) {
-        core.sessions
-            .lock()
-            .unwrap()
-            .insert(sid.to_string(), json!({"id": sid, "model": model}));
+        core.session_insert(sid, &json!({"id": sid, "model": model}));
     }
 
     fn config_with_providers() -> Value {
