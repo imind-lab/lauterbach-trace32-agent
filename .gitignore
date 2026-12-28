@@ -1,4 +1,5 @@
 /target
 .superpowers/
+.worktrees/
 node_modules
 /.trace32
