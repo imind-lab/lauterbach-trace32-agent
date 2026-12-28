@@ -208,7 +208,7 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
     }
     let model_override = normalize_model(body.get("model"));
     if let Some(model) = &model_override {
-        providers::persist_default_if_unconfigured(core, model);
+        crate::direct::rest::persist_default_if_unconfigured(core, model);
         let updated_info = core.session_ensure_and_update(
             sid,
             || {
@@ -320,7 +320,7 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
 pub fn session_switch_model(core: &Core, sid: &str, body: &Value) -> (u16, Value) {
     let model = normalize_model(body.get("model"))
         .unwrap_or_else(|| json!({ "providerID": PROVIDER_ID, "modelID": MODEL_ID }));
-    providers::persist_default_if_unconfigured(core, &model);
+    crate::direct::rest::persist_default_if_unconfigured(core, &model);
     let existing = core.session_update(sid, |sess| {
         sess["model"] = model.clone();
         sess["time"]["updated"] = json!(now_ms());
@@ -349,3 +349,6 @@ pub fn session_abort(core: &Core, sid: &str) -> (u16, Value) {
 pub fn empty_list() -> (u16, Value) {
     (200, json!([]))
 }
+
+#[cfg(test)]
+mod tests;
