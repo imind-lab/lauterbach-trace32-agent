@@ -43,7 +43,7 @@
 - Test: `src/direct/rest/mod.rs` 的 `#[cfg(test)] mod tests`（现有 18 个测试所在处，新增测试加在此模块内）
 
 **Interfaces:**
-- Consumes: 现有 30 个 handler 的签名，全部不变——`misc::path_info() -> (u16, Value)`、`providers::auth_set(core: &Arc<Core>, pid: &str, body: &Value) -> impl Future<Output = (u16, Value)>` 等。
+- Consumes: 现有 29 个路由 arm 的 handler 签名，全部不变——`misc::path_info() -> (u16, Value)`、`providers::auth_set(core: &Arc<Core>, pid: &str, body: &Value) -> impl Future<Output = (u16, Value)>` 等。
 - Produces（Task 2 依赖）：
   - `pub enum Contract { MustBeValidV1, Free }`（`src/direct/rest/mod.rs`）
   - `pub struct Route { pub method: &'static str, pub pattern: &'static [&'static str], pub multi: bool, pub contract: Contract }` —— `multi: true` 表示 `pattern` 最后一段是多值尾段（`todo|diff|children`）
@@ -52,7 +52,7 @@
 
 - [ ] **Step 1: 写失败测试——路由表条目数与逐条路径**
 
-在 `src/direct/rest/mod.rs` 的 `mod tests` 内新增。断言 `ROUTES.len() == 30`，且 `ROUTES` 的 `(method, pattern)` 集合逐条等于下表（这是现有 `match` 的完整转录，`_` 表示通配段）：
+在 `src/direct/rest/mod.rs` 的 `mod tests` 内新增。断言 `ROUTES.len() == 29`，且 `ROUTES` 的 `(method, pattern)` 集合逐条等于下表（这是现有 `match` 的完整转录，`_` 表示通配段；29 = 现有 `match` 的 29 个非兜底 arm，`_ =>` 兜底臂不计入）：
 
 ```
 GET path / GET project/current / GET config/providers / GET provider /
@@ -100,7 +100,7 @@ Expected: 先 FAIL（若 Step 3 的实现按表序扫描，`["session","_"]` 在
 
 遍历 `ROUTES`，断言 `Contract::MustBeValidV1` 的条目集合**恰好**等于四条（CLAUDE.md 钉死）：`GET config/providers`、`GET provider`、`GET agent`、`GET config`。断言其余全部条目的 `contract` 是 `Free`。
 
-- [ ] **Step 7: 跑测试确认失败，再给 30 条逐一标注 `Contract`**
+- [ ] **Step 7: 跑测试确认失败，再给 29 条逐一标注 `Contract`**
 
 Step 3 定义的 `Route` 已含 `contract: Contract` 字段；Step 3 实现时先全部填 `Contract::Free`（让 Step 6 的测试能编译并失败在「集合不等于四条」上，而不是失败在字段缺失上）。本步把四条红线路由改成 `Contract::MustBeValidV1`。
 
