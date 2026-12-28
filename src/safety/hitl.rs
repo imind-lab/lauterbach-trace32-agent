@@ -378,11 +378,14 @@ mod tests {
         let result = task.await.unwrap();
         assert!(result.is_err(), "超时必须返回 Err（拒绝语义）");
         next_replied(&mut rx, &rid).await;
-        // pending 已清理。改前这里还断言了 `core.pending_perm` 为空（oneshot
-        // 表）；`Approvals` 视图按职责表只暴露 meta 的**列表**，没有 oneshot 表
-        // 的列表方法（给 TUI 铺卡片只需要 meta），所以这条只能查 meta 表。
-        // oneshot 表的清理仍由上面两行 `pending_perm_take` 保证 —— 若它漏了，
-        // `unknown_rid_reply_is_tolerated` 之外还会有第二个回执落到同一个通道。
+        // 超时路径把两张表都清干净，改前是两条断言（`pending_perm` 与
+        // `pending_perm_meta` 各自 `.lock().unwrap().is_empty()`）；两条都留着，
+        // 否则删掉 `decide` 里的 oneshot 清理不会有测试变红（清理是两条独立
+        // 语句，`unknown_rid_reply_is_tolerated` 不走超时路径）。为此
+        // `Approvals` 加了只读的 `pending_perm_len` —— 与 `running_len` 同理：
+        // 那个方法也是为保住改前断言才加的，只读长度不扩大 `Approvals` 的能力
+        // 类（它本来就允许往这张表插入与取走）。
+        assert!(core.pending_perm_len() == 0, "超时后 oneshot 表必须清空");
         assert!(core.pending_perm_meta_list().is_empty());
     }
 

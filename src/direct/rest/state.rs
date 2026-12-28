@@ -93,11 +93,11 @@ pub trait Events: Send + Sync {
 /// 那样「锁不跨 await」（`sessions.rs` 模块头写着的约束）就没人守得住。方法名
 /// 是动词短语，不是字段访问器的别名。
 ///
-/// 收 `default` / `f` 闭包的方法（`session_ensure`、`session_create` 之外的
-/// `session_update`、`session_ensure_and_update`）是**为了保持加锁语义**，不是
-/// 为了好看：默认壳的 `model` 要调 `providers::default_model_pair_for`（读
-/// config.json + 设置），在加锁前算好会改变读配置的时机；「读旧值 → 判断改没
-/// 改 → 改 → 决定发不发事件」拆成两次调用会把判断放到锁外。
+/// 收 `default` / `f` 闭包的方法（`session_ensure`、`session_update`、
+/// `session_ensure_and_update`）是**为了保持加锁语义**，不是为了好看：默认壳的
+/// `model` 要调 `providers::default_model_pair_for`（读 config.json + 设置），
+/// 在加锁前算好会改变读配置的时机；「读旧值 → 判断改没改 → 改 → 决定发不发
+/// 事件」拆成两次调用会把判断放到锁外。
 pub trait SessionStore: Send + Sync {
     /// 所有会话，`(sid, 会话)` 对，按 sid 序（`BTreeMap` 的 key 序）。
     ///
@@ -122,12 +122,20 @@ pub trait SessionStore: Send + Sync {
     /// 带着同一个 id 会双双通过检查。
     fn session_create(&self, sid: &str, sess: &Value) -> Option<()>;
     /// 在**一次加锁**里「确保存在 → 就地改 → 返回改后的克隆」。会话不存在时
-    /// 先用 `default` 建壳（`default` 在锁内调用，保持原代码读 config.json
-    /// 的时机），再交给 `f`。返回 `f` 的产出。
+    /// 先用 `default` 建壳，再交给 `f`；返回 `f` 的产出。
     ///
-    /// `PATCH` 改名、切模型、首次 prompt 命名会话都要「读旧值 → 判断 → 改 →
-    /// 决定是否发事件」，拆成 ensure + get + update 三次调用会让判断落在锁
-    /// 外，并发改同一会话时与改前分叉。锁不出这个调用。
+    /// 唯一调用点是 `sessions.rs` 的 `session_prompt`（带 `body.model` 覆盖会话
+    /// 模型那条路径，改前是 `core.sessions.lock()` 上的一段内联块）。它需要这个
+    /// 方法而不是 `session_ensure` + `session_update` 的组合，两个理由：
+    ///
+    /// 1. `default` 必须在锁内求值 —— 默认壳的 `model` 要调
+    ///    `providers::default_model_pair_for`（读 config.json + 设置），改前就是
+    ///    持锁时读的，挪到锁前会改变读配置的时机与并发行为。
+    /// 2. 「确保存在 → 读旧 model → 判断改没改 → 改 → 决定是否发 `session.updated`」
+    ///    必须对同一个会话原子完成；拆成两次调用会把判断放到锁外，并发改同一
+    ///    会话时会与改前分叉（双双发事件）。
+    ///
+    /// 锁不出这个调用。
     fn session_ensure_and_update<T>(
         &self,
         sid: &str,
@@ -160,6 +168,12 @@ pub trait Approvals: Send + Sync {
     fn always_allowed_contains(&self, tool: &str) -> bool;
     /// 记住一个「总是允许」的工具。
     fn always_allowed_insert(&self, tool: &str);
+    /// 待批 rid 数（测试断言「超时后两张表都清空」用）。
+    ///
+    /// 只读长度，不给任何新能力类：`Approvals` 本来就允许往这张表插入与取走，
+    /// 读长度不扩大暴露面。与 [`RuntimeCache::running_len`] 同理 —— 那个方法
+    /// 也是为了让测试保住改前的断言（`running.lock().unwrap().len()`）才加的。
+    fn pending_perm_len(&self) -> usize;
     /// 登记 rid 的回执通道（TUI 的回执落在这上面）。
     fn pending_perm_insert(&self, rid: &str, tx: tokio::sync::oneshot::Sender<String>);
     /// 登记 rid 的 `permission.asked` 载荷（`GET /permission` 读它）。
@@ -354,6 +368,10 @@ impl Approvals for Core {
 
     fn always_allowed_insert(&self, tool: &str) {
         self.always_allowed.lock().unwrap().insert(tool.to_string());
+    }
+
+    fn pending_perm_len(&self) -> usize {
+        self.pending_perm.lock().unwrap().len()
     }
 
     fn pending_perm_insert(&self, rid: &str, tx: tokio::sync::oneshot::Sender<String>) {
