@@ -233,23 +233,43 @@ impl TurnRuntime for RunFailingRuntime {
     fn set_session(&self, _sid: &str) {}
 }
 
-/// 把 `set_session` / `ensure` 收到的 sid 都记下来的假件，用来验证编排确实按
-/// 「先 `ensure` 再 `set_session` 再 `run`」的顺序接线（Task 8 裁决的接线点）。
-/// 编排里的顺序断言在 `turn.rs::tests::orchestration_calls_set_session_before_run`
-/// （那个要真编排跑起来），这里只断言假件自身的记录行为。
+/// 接线记录器：`ensure` / `set_session` 各自收到什么 sid，以及 `run` 有没有被调到。
+///
+/// 存在的理由是**让编排的接线断言有区分力**。假件若什么都不记，
+/// `turn.rs::tests::orchestration_wires_ensure_and_set_session_with_the_turn_sid`
+/// 就无从区分「编排没调」与「调了但假件没记」—— 两者都读成 `None`。
+///
+/// **它记不到 `set_session` 与 `run` 的先后**：`#[async_trait]` 把方法体包进
+/// future，`rt.run(..)` 只是构造 future，真正的记录发生在编排 `poll` 它的时候。
+/// 顺序因此不被断言，而是由 `run_turn_inner` 第 3 → 4 步的行文保证（我实测过：
+/// 把 `rt.set_session(sid)` 挪到 `rt.run(..)` 之后，这条记录仍是 `true`）。
 pub struct RecordingRuntime {
-    inner: FakeRuntime,
+    ensured: Mutex<Option<String>>,
+    session: Mutex<Option<String>>,
+    /// `run` 被 poll 到的次数。`None` = 从未被 poll 过。
+    runs: Mutex<Option<usize>>,
 }
 
 impl RecordingRuntime {
     pub fn new() -> Self {
         Self {
-            inner: FakeRuntime::new(),
+            ensured: Mutex::new(None),
+            session: Mutex::new(None),
+            runs: Mutex::new(None),
         }
     }
 
+    pub fn ensured(&self) -> Option<String> {
+        self.ensured.lock().unwrap().clone()
+    }
+
     pub fn session(&self) -> Option<String> {
-        self.inner.session()
+        self.session.lock().unwrap().clone()
+    }
+
+    /// `run` 被 poll 到的次数。`None` = `run` 从未发生。
+    pub fn runs(&self) -> Option<usize> {
+        *self.runs.lock().unwrap()
     }
 }
 
@@ -262,15 +282,19 @@ impl Default for RecordingRuntime {
 #[async_trait]
 impl TurnRuntime for RecordingRuntime {
     async fn ensure(&self, sid: &str) -> Result<(), String> {
-        self.inner.ensure(sid).await
+        *self.ensured.lock().unwrap() = Some(sid.to_string());
+        Ok(())
     }
 
-    async fn run(&self, sid: &str, text: &str) -> crate::adk::Result<TurnStream> {
-        self.inner.run(sid, text).await
+    async fn run(&self, _sid: &str, _text: &str) -> crate::adk::Result<TurnStream> {
+        // 同一把 `Mutex` 锁不能重入：先取出旧值、guard 随语句结束释放，再写回。
+        let prev = *self.runs.lock().unwrap();
+        *self.runs.lock().unwrap() = Some(prev.unwrap_or(0) + 1);
+        Ok(Box::pin(crate::adk::futures::stream::empty()))
     }
 
     fn set_session(&self, sid: &str) {
-        self.inner.set_session(sid);
+        *self.session.lock().unwrap() = Some(sid.to_string());
     }
 }
 
@@ -377,18 +401,30 @@ mod tests {
         assert_eq!(rt.ensured().as_deref(), Some("ses_1"));
     }
 
-    /// `set_session` 在 `run` 之前被编排调用（记录型假件）。
+    /// 记录器三个接线点都记得到；`runs` 能区分「`run` 没发生」与「发生了 N 次」。
     #[tokio::test]
-    async fn set_session_is_visible_to_the_runtime() {
+    async fn recording_runtime_records_every_wiring_point() {
         let rt = RecordingRuntime::new();
+        assert_eq!(rt.ensured(), None, "未调用前应为 None");
         assert_eq!(rt.session(), None, "未调用前应为 None");
+        assert_eq!(rt.runs(), None, "`run` 未发生时为 None");
+
+        rt.ensure("ses_1").await.unwrap();
         rt.set_session("ses_1");
+        // `run` 返回的是流，不 poll 就什么都不会发生（`unused_must_use` 钉着这点）。
+        // 这里要的是「被驱动过」，所以消费到空为止。
+        let mut st = rt.run("ses_1", "x").await.unwrap();
+        while st.next().await.is_some() {}
+        let mut st = rt.run("ses_1", "y").await.unwrap();
+        while st.next().await.is_some() {}
+        assert_eq!(rt.ensured().as_deref(), Some("ses_1"));
         assert_eq!(rt.session().as_deref(), Some("ses_1"));
+        assert_eq!(rt.runs(), Some(2), "两次 run 都要记到");
     }
 
     /// 签名断言：`run_turn` 收 `Arc<dyn TurnRuntime>`，四个假件都要能被塞进去。
     #[test]
-    fn fakes_are_second_and_third_turn_runtime_impls() {
+    fn fakes_are_turn_runtime_impls() {
         let _: Arc<dyn TurnRuntime> = Arc::new(FakeRuntime::new());
         let _: Arc<dyn TurnRuntime> = Arc::new(FailingRuntime::new("x"));
         let _: Arc<dyn TurnRuntime> = Arc::new(RunFailingRuntime::new("x"));

@@ -8,9 +8,12 @@
 //! 交给实现（`set_session`）。
 //!
 //! **这不是设计文档否决的 Approach C**。被否决的是「为假想的未来框架抽象 agent
-//! runtime」——没有第二个实现去验证抽象形状。这里的第二个实现是
-//! [`crate::agent::testing::FakeRuntime`]，它是这个抽象的第一个真实消费者，形状
-//! 由它验证；接口刻意不扩成完整的 `AgentRuntime` 抽象。
+//! runtime」——没有第二个实现去验证抽象形状。这里的两个实现是
+//! [`AgentRuntimeSeam`]（生产）与 [`crate::agent::testing::FakeRuntime`]（测试），
+//! 后者是这个抽象的第一个真实消费者，形状由它验证；接口刻意不扩成完整的
+//! `AgentRuntime` 抽象 —— `AgentRuntime` 自己**没有** `impl TurnRuntime`：它的
+//! `ensure` 只能是 no-op（装配是 `ensure_runtime` 的事），谁把生产路径接到它身上
+//! 就会静默跳过装配，而它的 `run` 要在 REST body 来的会话 id 上 `panic!`。
 //!
 //! **`run` 是 `async fn`（brief 接口表写的是同步签名，见下方「与 brief 的偏差」）**。
 //!
@@ -65,7 +68,7 @@ use crate::adk::futures::StreamExt;
 use crate::agent::events::{
     DiffState, consume_event, ensure_adk_session, ensure_runtime, placeholder_become,
 };
-use crate::agent::{AgentRuntime, PLACEHOLDER_READY, PLACEHOLDER_START};
+use crate::agent::{PLACEHOLDER_READY, PLACEHOLDER_START};
 use crate::direct::rest::{Core, Events, RuntimeCache, SessionStore};
 use crate::direct::shape;
 use crate::direct::translate::{PartStream, Publish, ToolPairing};
@@ -112,36 +115,6 @@ pub trait TurnRuntime: Send + Sync {
 
 /// 回合的固定 user 身份（与 `ensure_adk_session` 建会话时用的同一个）。
 pub const TURN_USER_ID: &str = "user";
-
-/// 具体 runtime 自己作为一个 `TurnRuntime`：装配是 no-op（`ensure_runtime` 才管
-/// MCP 配置、模型指纹缓存，`AgentRuntime` 自己管不着），跑一轮与绑 sid 都转发给
-/// 它自己的 runner / HITL handler。生产路径不用它（走 [`AgentRuntimeSeam`]，那才
-/// 有懒装配），但它是「接缝不是为假想框架抽象」的证据之一：同一个具体类型直接
-/// 就能当接缝用。
-#[async_trait]
-impl TurnRuntime for AgentRuntime {
-    /// 具体 runtime 的装配由 `ensure_runtime` 做（它要 `Core` 的设置、MCP 配置、
-    /// 模型指纹缓存，都不是 `AgentRuntime` 自己能管的），所以这里是 no-op。
-    async fn ensure(&self, _sid: &str) -> Result<(), String> {
-        Ok(())
-    }
-
-    async fn run(&self, sid: &str, text: &str) -> crate::adk::Result<TurnStream> {
-        // 身份在 `run_turn` 里已用同样的字符串校验过（失败走 `startup_failed`），
-        // 所以这里的 `expect` 针对的是内部不变量，不是用户输入。
-        let user_id = crate::adk::UserId::try_from(TURN_USER_ID)
-            .unwrap_or_else(|e| panic!("run_turn 已校验过的 user 身份失效: {e}"));
-        let session_id = crate::adk::SessionId::try_from(sid)
-            .unwrap_or_else(|e| panic!("run_turn 已校验过的 sid 失效: {e}"));
-        self.runner
-            .run(user_id, session_id, Content::new("user").with_text(text))
-            .await
-    }
-
-    fn set_session(&self, sid: &str) {
-        self._hitl.set_session(sid);
-    }
-}
 
 /// The session's model selection (`{providerID, modelID}`), if any.
 fn session_model(core: &Core, sid: &str) -> Option<Value> {
@@ -246,73 +219,80 @@ pub async fn run_turn(rt: Arc<dyn TurnRuntime>, core: Arc<Core>, sid: String, te
 
 /// 生产路径的 `TurnRuntime`：把「装配」与「跑一轮」放在同一条接缝后面。
 ///
-/// `ensure` 转发 `ensure_runtime`（懒装配 + 按 sid 缓存 + 模型切换重建 + 失败不
-/// 缓存）+ adk 会话 get-or-create + 把 sid 绑到那个 runtime 的 HITL handler 上；
-/// `set_session` 记下 sid、`run` 取它去缓存里拿具体 `AgentRuntime`，所以两者必然
-/// 作用在同一个 runtime 上。
+/// `ensure` 装配（`ensure_runtime`：懒 + 按 sid 缓存 + 模型切换重建 + 失败不
+/// 缓存）、建 adk 会话、把 sid 绑到那个 runtime 的 HITL handler 上，并**把拿到的
+/// `Arc` 存下来**；`run` 直接用存下的那个，所以「装配的是谁、跑的就是谁」由构造
+/// 保证，而不是靠再查一次缓存碰巧查到同一个。
 pub struct AgentRuntimeSeam {
     core: Arc<Core>,
-    sid: std::sync::Mutex<Option<String>>,
+    /// `ensure` 存下的本轮 runtime。`run` 用它，不再回缓存查第二次 —— 查第二次
+    /// 会开出「装配与跑用的是两个 runtime」的窗口（会话模型在两步之间变化时
+    /// `ensure_runtime` 会重建）。
+    runtime: std::sync::Mutex<Option<Arc<crate::agent::AgentRuntime>>>,
 }
 
 impl AgentRuntimeSeam {
     pub fn new(core: Arc<Core>) -> Self {
         Self {
             core,
-            sid: std::sync::Mutex::new(None),
+            runtime: std::sync::Mutex::new(None),
         }
-    }
-
-    /// sid → 已装配的 runtime。sid 由 `set_session` 存、这里取（接缝的 `run` 签名
-    /// 里带 sid，但缓存键必须与 `ensure` 用的是同一个，所以统一走这条路径）。
-    async fn runtime(&self) -> Result<Arc<crate::agent::AgentRuntime>, String> {
-        let sid = self
-            .sid
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| "set_session 未调用".to_string())?;
-        ensure_runtime(&self.core, &sid).await
     }
 }
 
 #[async_trait]
 impl TurnRuntime for AgentRuntimeSeam {
     /// 装配 + adk 会话 get-or-create + **把本轮 sid 绑到那个 runtime 的 HITL
-    /// handler 上**。第三件事必须在 `ensure` 里做而不是留给编排的 `set_session`：
-    /// 第三件事（绑 sid）必须在 `ensure` 里做，不能留给编排第 4 步的
-    /// `rt.set_session(sid)`：`AgentRuntimeSeam` 手里没有 runtime 实例（实例在
-    /// `Core.agents` 缓存里，只有 `ensure_runtime` 拿得到），而
-    /// `ensure_runtime` 的 `AgentSlot::Hit` 分支会**原样返回缓存里的 runtime** ——
-    /// `HitlHandler` 是 `assemble` 时按 runtime 新建的，所以缓存命中时复用上一轮
-    /// 那个 handler。改前不存在这个问题：`ensure_runtime` 的返回值就是本轮
-    /// runtime，`runtime.set_session(sid)` 直接打在它身上。若把绑定推迟到编排
-    /// 第 4 步，seam 只能打在自己身上、到不了任何 handler，表现是第二轮起的
-    /// `permission.asked` 的 `sessionID` 变成空串（`tests/e2e_m3.rs` 场景 2
-    /// `approval_flow_once_and_always` 钉的就是这个字段，实测红）。在 `ensure`
-    /// 里绑，每轮拿到的都是本轮实际要用的那个 runtime，与改前逐字等价。
+    /// handler 上**，并把 `Arc` 存进 [`Self::runtime`] 给 `run` 用。
+    ///
+    /// 绑 sid 必须在这里做，不能留给编排第 4 步的 `rt.set_session(sid)`：
+    /// `AgentRuntimeSeam` 手里没有 runtime 实例（实例在 `Core.agents` 缓存里，
+    /// 只有 `ensure_runtime` 拿得到），而 `ensure_runtime` 的 `AgentSlot::Hit`
+    /// 分支会**原样返回缓存里的 runtime** —— `HitlHandler` 是 `assemble` 时按
+    /// runtime 新建的，所以缓存命中时复用上一轮那个 handler。改前不存在这个
+    /// 问题：`ensure_runtime` 的返回值就是本轮 runtime，`runtime.set_session(sid)`
+    /// 直接打在它身上。若把绑定推迟到编排第 4 步，seam 只能打在自己身上、到不了
+    /// 任何 handler，表现是第二轮起的 `permission.asked` 的 `sessionID` 变成空串
+    /// （`tests/e2e_m3.rs` 场景 2 `approval_flow_once_and_always` 钉的就是这个
+    /// 字段，实测红）。在 `ensure` 里绑，每轮拿到的都是本轮实际要用的那个
+    /// runtime，与改前逐字等价。
     async fn ensure(&self, sid: &str) -> Result<(), String> {
         let rt = ensure_runtime(&self.core, sid).await?;
         ensure_adk_session(&rt, sid).await?;
         rt.set_session(sid);
+        *self.runtime.lock().unwrap() = Some(rt);
         Ok(())
     }
 
     async fn run(&self, sid: &str, text: &str) -> crate::adk::Result<TurnStream> {
-        let rt = self.runtime().await.map_err(|e| {
-            crate::adk::AdkError::internal(
-                crate::adk::ErrorComponent::Agent,
-                "runtime.ensure_failed",
-                e,
+        // `ensure` 一定在 `run` 之前被编排调用（`run_turn_inner` 第 3 步 → 第 5
+        // 步），所以这里的 `expect` 针对的是接缝自己的调用契约，不是用户输入。
+        let rt = self
+            .runtime
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("run_turn 保证 ensure 先于 run");
+        rt.runner
+            .run(
+                crate::adk::UserId::try_from(TURN_USER_ID).map_err(|e| self_err(&e))?,
+                crate::adk::SessionId::try_from(sid).map_err(|e| self_err(&e))?,
+                Content::new("user").with_text(text),
             )
-        })?;
-        rt.run(sid, text).await
+            .await
     }
 
-    /// 记下本轮 sid，`run` 取出它去缓存里拿 runtime（见 [`Self::runtime`]）。
-    fn set_session(&self, sid: &str) {
-        *self.sid.lock().unwrap() = Some(sid.to_string());
-    }
+    /// 记下本轮 sid 没有意义（`run` 直接用 `ensure` 存下的 runtime），所以这里是
+    /// no-op —— 保留方法只为让接缝的调用方（编排第 4 步）不必区分实现。
+    fn set_session(&self, _sid: &str) {}
+}
+
+fn self_err(e: &crate::adk::IdentityError) -> crate::adk::AdkError {
+    crate::adk::AdkError::internal(
+        crate::adk::ErrorComponent::Agent,
+        "identity.invalid",
+        e.to_string(),
+    )
 }
 
 async fn run_turn_inner(
@@ -385,26 +365,18 @@ async fn run_turn_inner(
 
     // 4. HITL approvals for this turn carry the session id (Task 8 ruling).
     //    改前这里是 `runtime.set_session(sid)`（`ensure_runtime` 的返回值）；现在
-    //    编排手里只有接缝，所以这一步对生产实现只是「记下 sid」，真正的绑定在
-    //    `AgentRuntimeSeam::ensure` 里（第 3 步）—— 那是唯一拿得到本轮 runtime
-    //    实例的地方，也是唯一能保持「绑的就是本轮要跑的那个」的位置。
+    //    编排手里只有接缝，真正的绑定在 `AgentRuntimeSeam::ensure` 里（第 3 步）
+    //    —— 那是唯一拿得到本轮 runtime 实例的地方，也是唯一能保持「绑的就是本轮
+    //    要跑的那个」的位置。这一步对生产实现是 no-op，保留只为让编排不必区分实现。
     rt.set_session(sid);
-    // 身份校验留在这里：失败要走 `startup_failed`（❌ part + 收口契约），而那条
-    // 路径要 `cell` / `ph` / `stream` 都在手边 —— 塞进接缝就得让接缝的失败以另
-    // 一种错误类型出现，把编排的错误处理劈成两半。
-    if let Err(e) = crate::adk::UserId::try_from(TURN_USER_ID) {
-        startup_failed(
-            core,
-            sid,
-            &mut asst,
-            &mut stream,
-            &cell,
-            &ph,
-            &e.to_string(),
-        )
-        .await;
-        return;
-    }
+    // 会话 id 校验留在这里：失败要走 `startup_failed`（❌ part + 收口契约），而
+    // 那条路径要 `cell` / `ph` / `stream` 都在手边 —— 塞进接缝就得让接缝的失败以
+    // 另一种错误类型出现，把编排的错误处理劈成两半。
+    //
+    // `UserId::try_from(TURN_USER_ID)` 的校验**不**在这里：它是固定常量
+    // `"user"`，转换不可能失败，写一条永远到不了的 `startup_failed` 分支只会让
+    // 下一个读者以为这条分支被覆盖过（审查 finding 2）。user 身份的转换在
+    // `AgentRuntimeSeam::run` 里做，失败作为 `Err` 回到编排的 `run` 错误分支。
     if let Err(e) = crate::adk::SessionId::try_from(sid) {
         startup_failed(
             core,
@@ -489,7 +461,7 @@ async fn run_turn_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::testing::{FakeRuntime, RunFailingRuntime, e2e_shape::*};
+    use crate::agent::testing::{FakeRuntime, RecordingRuntime, RunFailingRuntime, e2e_shape::*};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -842,17 +814,23 @@ mod tests {
     }
 
     /// 编排确实调了 `ensure(sid)` 与 `set_session(sid)`，且带的是本轮 sid
-    /// （Task 8 裁决的接线点）。顺序（第 3 步 `ensure` → 第 4 步 `set_session`
-    /// → `run`）由 `run_turn_inner` 的行文保证，这里断言两个接线点都收到了正确
-    /// 的入参 —— 假件只记「收到过」，顺序本身不在假件的断言能力内。
+    /// （Task 8 裁决的接线点），并且 `run` 确实被驱动过一次。
+    ///
+    /// 用 [`RecordingRuntime`] 而不是 [`FakeRuntime`]：假件若什么都不记，这条
+    /// 断言就无从区分「编排没调」与「调了但假件没记」。
+    ///
+    /// **`set_session` 与 `run` 的先后不在这条断言里**：`#[async_trait]` 把方法体
+    /// 包进 future，记录发生在编排 poll 它的时候，所以把 `rt.set_session(sid)`
+    /// 挪到 `rt.run(..)` 之后这条测试仍然绿（实测过）。顺序由 `run_turn_inner`
+    /// 第 3 → 4 步的行文保证，并由 `tests/e2e_m3.rs::approval_flow_once_and_always`
+    /// 在真 runtime 上兜住（绑晚了 `permission.asked` 的 `sessionID` 会空）。
     #[tokio::test]
-    async fn orchestration_calls_ensure_and_set_session_with_the_turn_sid() {
+    async fn orchestration_wires_ensure_set_session_and_run() {
         let (_dir, core, mut frames) = tmp("setsess", cfg_with_mcp(empty_mcp()), empty_mcp());
         let sid = "ses_order";
         open_session(&core, sid);
 
-        let rt = FakeRuntime::new().with_events(vec![FakeRuntime::text_event("ok")]);
-        let rt = Arc::new(rt);
+        let rt = Arc::new(RecordingRuntime::new());
         run_turn(rt.clone(), core.clone(), sid.to_string(), "hi".into()).await;
 
         assert_eq!(
@@ -864,6 +842,11 @@ mod tests {
             rt.session().as_deref(),
             Some(sid),
             "set_session 必须收到本轮 sid"
+        );
+        assert_eq!(
+            rt.runs(),
+            Some(1),
+            "run 必须被驱动一次（编排第 5 步消费事件流）"
         );
         frames
             .wait_for(
