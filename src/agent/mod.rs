@@ -7,6 +7,15 @@
 
 pub mod events;
 pub mod prompt;
+pub mod turn;
+
+#[cfg(test)]
+pub mod testing;
+
+/// 回合开始时的占位文本（runtime 装配中）。`events.rs` 与 `turn.rs` 共用。
+pub const PLACEHOLDER_START: &str = "⏳ 正在启动 TRACE32 调试智能体（连接 MCP + 目标板）…";
+/// runtime 就绪后的占位文本（等模型首个事件）。
+pub const PLACEHOLDER_READY: &str = "🤔 智能体正在分析（连接已就绪）…";
 
 use std::sync::Arc;
 

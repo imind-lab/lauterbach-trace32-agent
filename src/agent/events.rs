@@ -35,22 +35,16 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use serde_json::json;
 
-use crate::adk::futures::StreamExt;
+use crate::adk::Event;
 use crate::adk::session::CreateRequest;
-use crate::adk::{Content, Event};
 use crate::direct::rest::Core;
 use crate::direct::rest::{AgentSlot, Events, RuntimeCache, SessionStore, SettingsView};
 use crate::direct::shape;
 use crate::direct::translate::{
-    PartStream, Publish, ToolPairing, clean_output, finished_state, tool_state_running,
+    PartStream, ToolPairing, clean_output, finished_state, tool_state_running,
 };
 use crate::safety::hitl::HitlHandler;
 use crate::safety::policy::TierPolicy;
-
-use tokio_util::sync::CancellationToken;
-
-const PLACEHOLDER_START: &str = "⏳ 正在启动 TRACE32 调试智能体（连接 MCP + 目标板）…";
-const PLACEHOLDER_READY: &str = "🤔 智能体正在分析（连接已就绪）…";
 
 /// Material extracted from one event's parts, consumed by the turn loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,37 +235,15 @@ fn text_of(part: &Value) -> &str {
     part.get("text").and_then(Value::as_str).unwrap_or("")
 }
 
-// ------------------------------------------------------------- run_turn
-
 /// The session's model selection (`{providerID, modelID}`), if any.
 fn session_model(core: &Core, sid: &str) -> Option<Value> {
     core.session_model(sid)
 }
 
-/// Advance `session.time.updated` and publish `session.updated` (the TUI
-/// treats a stale session timestamp as "QUEUED" residue).
-fn touch_session(core: &Core, sid: &str) {
-    let Some(info) = core.session_update(sid, |sess| {
-        sess["time"]["updated"] = json!(shape::now_ms());
-    }) else {
-        return;
-    };
-    core.publish("session.updated", json!({ "sessionID": sid, "info": info }));
-}
-
-/// Replace the stored copy of the assistant message (matched by id) with the
-/// finished `asst`. Rust clones break the Python list-element aliasing, so
-/// `time.completed`/`error` must be written back or `GET /message` hydrates
-/// a message stuck in the unfinished render state.
-fn writeback_message(core: &Core, sid: &str, asst: &Value) {
-    let id = asst.get("id").and_then(Value::as_str).unwrap_or("");
-    core.message_replace_last(sid, id, asst);
-}
-
 /// Mutate the placeholder part in the parts table and publish the update
 /// (the reference mutates the single aliased dict; here the cell copy is the
 /// source of truth for later hydrations).
-fn placeholder_become(
+pub(crate) fn placeholder_become(
     core: &Core,
     cell: &Arc<Mutex<Vec<Value>>>,
     ph: &Value,
@@ -293,62 +265,6 @@ fn placeholder_become(
         *p = updated.clone();
     }
     core.publish("message.part.updated", json!({ "part": updated }));
-}
-
-/// The shared finish contract (normal / error / cancelled / startup-failure):
-/// close the stream, stamp `time.completed`, publish, touch the session,
-/// then idle. Missing any step leaves the TUI message unfinished.
-async fn finish_contract(core: &Arc<Core>, sid: &str, asst: &mut Value, stream: &mut PartStream) {
-    stream.close();
-    asst["time"]["completed"] = json!(shape::now_ms());
-    writeback_message(core, sid, asst);
-    core.publish("message.updated", json!({ "info": asst.clone() }));
-    touch_session(core, sid);
-    core.publish(
-        "session.status",
-        json!({ "sessionID": sid, "status": { "type": "idle" } }),
-    );
-    core.publish("session.idle", json!({ "sessionID": sid }));
-}
-
-/// User abort: keep the generated parts, mark the message aborted and idle
-/// (opencode aborted-message shape: `error.state = "aborted"`).
-async fn finish_cancelled(core: &Arc<Core>, sid: &str, asst: &mut Value, stream: &mut PartStream) {
-    let mut p = stream.new_part("text");
-    p["text"] = json!("\n⏹ 已取消（用户中止执行）\n");
-    stream.add(p);
-    stream.close();
-    asst["time"]["completed"] = json!(shape::now_ms());
-    asst["error"] = json!({
-        "type": "error",
-        "isRetryable": false,
-        "state": "aborted",
-        "message": "用户中止执行",
-    });
-    writeback_message(core, sid, asst);
-    core.publish("message.updated", json!({ "info": asst.clone() }));
-    touch_session(core, sid);
-    core.publish(
-        "session.status",
-        json!({ "sessionID": sid, "status": { "type": "idle" } }),
-    );
-    core.publish("session.idle", json!({ "sessionID": sid }));
-}
-
-/// Runtime bring-up failure: the placeholder becomes an error marker, then
-/// the regular finish contract runs (the reference locks this shape too).
-async fn startup_failed(
-    core: &Arc<Core>,
-    sid: &str,
-    asst: &mut Value,
-    stream: &mut PartStream,
-    cell: &Arc<Mutex<Vec<Value>>>,
-    ph: &Value,
-    err: &str,
-) {
-    eprintln!("[direct] turn {sid}: agent 启动失败: {err}");
-    placeholder_become(core, cell, ph, &format!("❌ agent 启动失败：{err}"), true);
-    finish_contract(core, sid, asst, stream).await;
 }
 
 /// 有效模型配置：会话选真实 provider 时按 config.json 的 baseURL/apiKey
@@ -426,7 +342,7 @@ fn resolve_effective_model(
 /// policy + HITL handler + runner. Failures are not cached so the next
 /// prompt can retry. 缓存按会话 + 有效模型键校验，模型切换时关闭旧 toolset
 /// 并重建。
-async fn ensure_runtime(
+pub(crate) async fn ensure_runtime(
     core: &Arc<Core>,
     sid: &str,
 ) -> Result<Arc<crate::agent::AgentRuntime>, String> {
@@ -476,7 +392,10 @@ async fn ensure_runtime(
 /// adk requires the session to exist before `runner.run` (probe: a missing
 /// session surfaces as a stream error). Get-or-create; a conflicting create
 /// changes nothing and is the expected second-turn outcome.
-async fn ensure_adk_session(runtime: &crate::agent::AgentRuntime, sid: &str) -> Result<(), String> {
+pub(crate) async fn ensure_adk_session(
+    runtime: &crate::agent::AgentRuntime,
+    sid: &str,
+) -> Result<(), String> {
     let svc = runtime.runner.session_service().clone();
     let req = CreateRequest {
         app_name: runtime.runner.app_name().to_string(),
@@ -552,7 +471,7 @@ fn consume_material(stream: &mut PartStream, pairing: &mut ToolPairing, m: Diff)
 }
 
 /// Translate one adk event into PartStream material and consume it.
-fn consume_event(
+pub(crate) fn consume_event(
     stream: &mut PartStream,
     pairing: &mut ToolPairing,
     seen: &mut DiffState,
@@ -568,189 +487,6 @@ fn consume_event(
     for m in material {
         consume_material(stream, pairing, m);
     }
-}
-
-/// Full turn loop: build the assistant message and placeholder, lazily
-/// assemble the agent runtime, then drive one `runner.run` stream, finishing
-/// every path (normal / error / cancelled / startup failure) with the shared
-/// contract. Cleans up the `running` entry for `sid` on exit.
-pub async fn run_turn(core: Arc<Core>, sid: String, text: String) {
-    let token = core.running_token(&sid);
-    run_turn_inner(&core, &sid, &text, token).await;
-    core.running_remove(&sid);
-}
-
-async fn run_turn_inner(core: &Arc<Core>, sid: &str, text: &str, token: Option<CancellationToken>) {
-    // 1. assistant message: the model tag follows the session's selection so
-    //    the TUI's message-level model label matches what was actually used.
-    let mut asst_raw = json!({
-        "id": shape::new_id("msg"),
-        "sessionID": sid,
-        "role": "assistant",
-        "time": { "created": shape::now_ms() },
-    });
-    if let Some(m) = session_model(core, sid) {
-        asst_raw["providerID"] = m
-            .get("providerID")
-            .cloned()
-            .unwrap_or_else(|| json!(shape::PROVIDER_ID));
-        asst_raw["modelID"] = m
-            .get("modelID")
-            .cloned()
-            .unwrap_or_else(|| json!(shape::MODEL_ID));
-    }
-    let mut asst = shape::v1_message_info(&asst_raw);
-    let msg_id = asst
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    core.message_append(sid, asst.clone());
-    core.publish("message.updated", json!({ "info": asst.clone() }));
-    core.publish(
-        "session.status",
-        json!({ "sessionID": sid, "status": { "type": "working" } }),
-    );
-
-    // 2. placeholder: appended to the part table directly, then registered
-    //    with the stream so first real content retires it.
-    let cell: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-    core.part_insert(&msg_id, cell.clone());
-    let publish = {
-        let core = core.clone();
-        Arc::new(move |t: &str, d: Value| core.publish(t, d)) as Publish
-    };
-    let mut stream = PartStream::new(msg_id.clone(), sid.to_string(), cell.clone(), publish);
-    let mut ph = stream.new_part("text");
-    ph["text"] = json!(PLACEHOLDER_START);
-    cell.lock().unwrap().push(ph.clone());
-    core.publish("message.part.updated", json!({ "part": ph.clone() }));
-    stream.set_placeholder(ph.clone());
-
-    // 3. runtime bring-up (MCP connect + agent assembly), cached per sid.
-    let runtime = match ensure_runtime(core, sid).await {
-        Ok(r) => r,
-        Err(err) => {
-            startup_failed(core, sid, &mut asst, &mut stream, &cell, &ph, &err).await;
-            return;
-        }
-    };
-    placeholder_become(core, &cell, &ph, PLACEHOLDER_READY, false);
-
-    // If the turn was aborted while the runtime was starting, finish as
-    // cancelled without touching the model.
-    if token.as_ref().is_some_and(|t| t.is_cancelled()) {
-        finish_cancelled(core, sid, &mut asst, &mut stream).await;
-        return;
-    }
-
-    // 4. HITL approvals for this turn carry the session id (Task 8 ruling).
-    runtime.set_session(sid);
-    if let Err(err) = ensure_adk_session(&runtime, sid).await {
-        startup_failed(core, sid, &mut asst, &mut stream, &cell, &ph, &err).await;
-        return;
-    }
-    let user_id = match crate::adk::UserId::try_from("user") {
-        Ok(u) => u,
-        Err(e) => {
-            startup_failed(
-                core,
-                sid,
-                &mut asst,
-                &mut stream,
-                &cell,
-                &ph,
-                &e.to_string(),
-            )
-            .await;
-            return;
-        }
-    };
-    let session_id = match crate::adk::SessionId::try_from(sid) {
-        Ok(s) => s,
-        Err(e) => {
-            startup_failed(
-                core,
-                sid,
-                &mut asst,
-                &mut stream,
-                &cell,
-                &ph,
-                &e.to_string(),
-            )
-            .await;
-            return;
-        }
-    };
-    // `run()` itself may take a while (first model round trip); wrap it in
-    // the same select as the stream loop so an abort during the model wait
-    // finishes immediately instead of waiting for the first event.
-    let run_fut = runtime
-        .runner
-        .run(user_id, session_id, Content::new("user").with_text(text));
-    let es = match &token {
-        Some(tok) => {
-            tokio::select! {
-                _ = tok.cancelled() => {
-                    finish_cancelled(core, sid, &mut asst, &mut stream).await;
-                    return;
-                }
-                res = run_fut => res,
-            }
-        }
-        None => run_fut.await,
-    };
-    let mut es = match es {
-        Ok(s) => s,
-        Err(err) => {
-            startup_failed(
-                core,
-                sid,
-                &mut asst,
-                &mut stream,
-                &cell,
-                &ph,
-                &err.to_string(),
-            )
-            .await;
-            return;
-        }
-    };
-
-    // 5. consume the event stream; cooperative cancellation via the token.
-    let mut seen = DiffState::default();
-    let mut pairing = ToolPairing::new();
-    loop {
-        let item = match &token {
-            Some(tok) => {
-                tokio::select! {
-                    _ = tok.cancelled() => {
-                        finish_cancelled(core, sid, &mut asst, &mut stream).await;
-                        return;
-                    }
-                    item = es.next() => item,
-                }
-            }
-            None => es.next().await,
-        };
-        match item {
-            None => break,
-            Some(Err(err)) => {
-                eprintln!("[direct] turn {sid} error: {err:?}");
-                let mut p = stream.new_part("text");
-                p["text"] = json!(format!("\n[agent 错误] {err}"));
-                p["error"] = json!(true);
-                stream.add(p);
-                finish_contract(core, sid, &mut asst, &mut stream).await;
-                return;
-            }
-            Some(Ok(event)) => consume_event(&mut stream, &mut pairing, &mut seen, &event),
-        }
-    }
-
-    // 6. normal finish (the reference's last event is the terminal snapshot,
-    //    whose diff yields nothing new — the stream simply ends).
-    finish_contract(core, sid, &mut asst, &mut stream).await;
 }
 
 #[cfg(test)]
