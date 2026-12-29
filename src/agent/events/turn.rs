@@ -459,4 +459,6 @@ async fn run_turn_inner(
 }
 
 #[cfg(test)]
+mod fixtures;
+#[cfg(test)]
 mod tests;

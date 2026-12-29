@@ -1,97 +1,13 @@
 //! 回合编排的测试（Backend Modularization Task 4：从 `agent/turn.rs` 的
-//! `mod tests` 搬出，断言逐字不变）。
+//! `mod tests` 搬出，断言逐字不变；Task 5 把夹具抽到 `fixtures.rs`）。
 //!
 //! 这六个分支此前只能靠 spawn 子进程跑 e2e 触达；`TurnRuntime` 接缝把它们变成
 //! 单进程可断言的：装配失败 / 流中途错误 / 装配期取消 / id 转换失败 /
 //! 正常回合的完整 part 序列 / 编排接线（ensure → set_session → run）。
 
+use super::fixtures::*;
 use super::*;
 use crate::agent::testing::{FakeRuntime, RecordingRuntime, RunFailingRuntime, e2e_shape::*};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT: AtomicU64 = AtomicU64::new(0);
-
-/// 隔离 home + 隔离 `mcpServers.json`：「runtime 装配失败」这条分支的原因
-/// 必须可复现，而不是取决于开发者机器上有没有装 broker。
-/// 返回 `(home, core, 帧接收端)` —— 断言要看帧，所以通道必须交给测试。
-fn tmp(tag: &str, config: Value, mcp: Value) -> (PathBuf, Arc<Core>, Frames) {
-    let dir = std::env::temp_dir().join(format!(
-        "t32-turn-{tag}-{}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(dir.join(".trace32-agent")).unwrap();
-    std::fs::write(
-        dir.join(".trace32-agent").join("config.json"),
-        serde_json::to_string_pretty(&config).unwrap(),
-    )
-    .unwrap();
-    std::fs::write(dir.join("mcpServers.json"), mcp.to_string()).unwrap();
-    let cfg = crate::config::load(&|_| None, &dir, &dir).unwrap();
-    let (tx, rx) = tokio::sync::mpsc::channel(4096);
-    (dir, Arc::new(Core::new(cfg, tx)), Frames(rx))
-}
-
-/// 收帧消费者：`Core::publish` 走 `tx.try_send`，没有 receiver 时帧会被丢掉，
-/// 所以每条断言都要有一个真把帧收进 `Vec` 的消费者。
-struct Frames(tokio::sync::mpsc::Receiver<Value>);
-
-impl Frames {
-    /// 收到 `pred` 命中的帧为止。行数护栏防挂死：「等不到」必须是显式失败。
-    async fn wait_for(&mut self, pred: impl Fn(&Value) -> bool, what: &str) -> Value {
-        for _ in 0..MAX_FRAMES {
-            let f = self
-                .0
-                .recv()
-                .await
-                .unwrap_or_else(|| panic!("等不到 {what}：帧通道已关闭"));
-            if pred(&f) {
-                return f;
-            }
-        }
-        panic!("等不到 {what}：{MAX_FRAMES} 帧内未出现");
-    }
-}
-
-const MAX_FRAMES: usize = 400;
-
-fn frame_type(f: &Value) -> &str {
-    f["frame"]["payload"]["type"].as_str().unwrap_or("")
-}
-
-fn part_of(f: &Value) -> Value {
-    f["frame"]["payload"]["properties"]["part"].clone()
-}
-
-fn part_text(p: &Value) -> String {
-    p["text"].as_str().unwrap_or("").to_string()
-}
-
-/// 一条会话 + 在飞回合令牌（`session_prompt` spawn 回合前的两个动作）。
-fn open_session(core: &Arc<Core>, sid: &str) {
-    core.session_ensure(sid, || crate::direct::shape::make_session(Some(sid), None));
-    core.running_insert(sid, CancellationToken::new());
-}
-
-/// 配好模型的 config（`mcp` 段由调用方给，用来制造装配失败）。
-fn cfg_with_mcp(mcp: Value) -> Value {
-    json!({ "model": "probe", "mcp": mcp })
-}
-
-/// 空 mcp 配置：`connect_servers` 拿到空表 → 不连任何东西 → 装配成功。
-fn empty_mcp() -> Value {
-    json!({})
-}
-
-/// 装配失败：`mcpServers.json` 里一条 stdio server 指向不存在的二进制。
-fn broken_mcp() -> Value {
-    json!({ "bad": { "transport": "stdio", "command": ["/nonexistent/t32-broker"] } })
-}
 
 // ---------------------------------------------------------- 分支 ①
 
