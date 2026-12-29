@@ -199,13 +199,45 @@ async fn process_line(core: &Arc<Core>, tx: &mpsc::Sender<Value>, line: &str) ->
 #[cfg(unix)]
 pub async fn run_server() -> i32 {
     // FR-8.1: keep one private fd for protocol frames, then send fd1 to NUL.
+    //
+    // F8: every result is checked. A failed `dup(1)` means the frame stream
+    // has no writable end — every later write is EBADF — so exit non-zero
+    // instead of running a backend the TUI can never hear. A failed `dup2`
+    // is worse: fd1 stays on the TUI's stdout pipe, so any library print
+    // corrupts the frame stream (CLAUDE.md's 「stdout 只能写协议帧」 redline) —
+    // fatal. The messages go to stderr, the project's audit channel.
     let proto_fd = unsafe { libc::dup(1) };
-    unsafe {
-        let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
-        if devnull >= 0 {
-            libc::dup2(devnull, 1);
-            libc::close(devnull);
+    if proto_fd < 0 {
+        eprintln!(
+            "[direct] 无法复制 stdout 作为协议 fd（errno {}）：帧流没有可写端，退出",
+            std::io::Error::last_os_error()
+        );
+        return 3;
+    }
+    let devnull = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY) };
+    if devnull < 0 {
+        unsafe {
+            libc::close(proto_fd);
         }
+        eprintln!(
+            "[direct] 无法打开 /dev/null（errno {}）：fd1 无法重定向，库的 print 会污染帧流，退出",
+            std::io::Error::last_os_error()
+        );
+        return 3;
+    }
+    if unsafe { libc::dup2(devnull, 1) } < 0 {
+        unsafe {
+            libc::close(devnull);
+            libc::close(proto_fd);
+        }
+        eprintln!(
+            "[direct] 无法把 fd1 重定向到 /dev/null（errno {}）：stdout 仍是 TUI 的管道，任何库 print 都会打乱帧流，退出",
+            std::io::Error::last_os_error()
+        );
+        return 3;
+    }
+    unsafe {
+        libc::close(devnull);
     }
     let writer = FrameWriter { fd: proto_fd };
 
@@ -236,7 +268,16 @@ pub async fn run_server() -> i32 {
     // Handshake (FR-8.2): hello → server.connected → session replay. These go
     // straight to the fd before the pump starts, so the TUI sees them first
     // and out of the FIFO (which only carries frames from here on).
-    writer.write(&json!({ "kind": "hello", "version": "2" }));
+    //
+    // F8: the hello write's result is checked. The TUI's readiness gate is
+    // this frame (15 s timeout, then it kills the child), so a failed write
+    // here means the handshake can never complete — say so on stderr instead
+    // of letting the TUI report a generic startup timeout. The failure is
+    // not fatal to the loop (the pump path reports its own write failures),
+    // but it is the one frame whose loss is unconditionally unrecoverable.
+    if !writer.write(&json!({ "kind": "hello", "version": "2" })) {
+        eprintln!("[direct] hello 帧写入失败：TUI 将等满 15s 握手超时后杀掉本进程");
+    }
     writer.write(&json!({
         "kind": "event",
         "frame": shape::legacy_frame("server.connected", json!({})),
@@ -353,6 +394,66 @@ mod tests {
         }
         assert!(!w.write(&serde_json::json!({"kind":"hello","version":"2"})));
         unsafe {
+            libc::close(fds[1]);
+        }
+    }
+
+    // F8 的三条守卫（`run_server` 里的 `proto_fd < 0` / `devnull < 0` /
+    // `dup2 < 0` 三个 `return 3` 分支）没法在进程内整条跑 —— `run_server`
+    // 会重定向 fd1 并循环读 stdin。所以这里钉的是**机制**：坏 fd 让 `dup`
+    // 返回 < 0、让 `FrameWriter::write` 返回 false（守卫依赖的正是这两条，
+    // 缺了它们守卫就是「怎么都过」的死代码）；以及 `dup2` 成功半边真的把
+    // fd1 指到新目标、私有 fd 上的写不受影响。完整启动路径的失败分支靠
+    // 目检：每个分支都关 fd、打 stderr、在任何 writer 存在之前返回 3。
+    //
+    // **fd 必须串行使用**：测试线程共享进程 fd 表，`dup2` 会动 fd 1，并发的
+    // `dup`/`pipe` 可能撞上它。整组测试挂一把互斥锁。
+    static FD_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn dup_of_a_closed_fd_fails_and_a_writer_on_it_fails() {
+        let _g = FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let target = fds[1];
+        unsafe {
+            libc::close(target);
+        }
+        // dup of a closed fd fails with EBADF (< 0).
+        assert!(unsafe { libc::dup(target) } < 0);
+        // A writer bound to the closed fd reports failure, so the pump's
+        // stop-on-failed-write path is the same path a dead proto fd takes.
+        let w = FrameWriter { fd: target };
+        assert!(!w.write(&serde_json::json!({"kind":"hello","version":"2"})));
+        unsafe {
+            libc::close(fds[0]);
+        }
+    }
+
+    /// F8: `dup2` 的成功半边 —— fd1 被指到新目标后，写 fd1 落到新目标；
+    /// 恢复现场后一切照旧。私有 fd（`dup` 出来的那份）不受 `dup2` 影响。
+    #[test]
+    fn dup2_redirects_fd1_and_private_fd_still_writes() {
+        let _g = FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let saved = unsafe { libc::dup(1) };
+        assert!(saved >= 0);
+        assert_eq!(unsafe { libc::dup2(fds[1], 1) }, 1);
+        // 写「fd 1」现在落到管道读端。
+        let msg = b"probe\n";
+        assert_eq!(
+            unsafe { libc::write(1, msg.as_ptr() as *const _, msg.len()) },
+            msg.len() as isize
+        );
+        let mut buf = [0u8; 64];
+        let n = unsafe { libc::read(fds[0], buf.as_mut_ptr() as *mut _, buf.len()) };
+        assert_eq!(&buf[..n as usize], msg, "fd1 重定向后写入必须落到新目标");
+        // 恢复现场，别把后续测试的 stdout 弄丢。
+        assert_eq!(unsafe { libc::dup2(saved, 1) }, 1);
+        unsafe {
+            libc::close(saved);
+            libc::close(fds[0]);
             libc::close(fds[1]);
         }
     }
