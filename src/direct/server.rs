@@ -307,7 +307,8 @@ pub async fn run_server() -> i32 {
     core.publish(
         "server.instance.disposed",
         json!({ "directory": shape::directory() }),
-    );
+    )
+    .await;
 
     // Signal the pump (it drains what is still queued), then wait for it.
     let _ = exit_tx.send(true);

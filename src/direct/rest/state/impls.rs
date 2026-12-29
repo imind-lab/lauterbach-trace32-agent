@@ -15,16 +15,18 @@ use serde_json::{Value, json};
 
 use tokio_util::sync::CancellationToken;
 
+use crate::adk::async_trait;
 use crate::config::Config;
 use crate::direct::rest::state::{
     AgentSlot, Approvals, Core, Events, RuntimeCache, SessionStore, SettingsView,
 };
 use crate::direct::shape;
 
+#[async_trait]
 impl Events for Core {
-    fn publish(&self, etype: &str, data: Value) {
+    async fn publish(&self, etype: &str, data: Value) {
         let frame = json!({ "kind": "event", "frame": shape::legacy_frame(etype, data) });
-        let _ = self.tx.try_send(frame);
+        super::events::publish_frame(&self.tx, &frame).await;
     }
 }
 

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
+use crate::adk::async_trait;
 use crate::direct::shape;
 
 use super::text::fence_for;
@@ -18,14 +19,29 @@ use super::text::fence_for;
 // ---------------------------------------------------------------- PartStream
 
 /// Publish callback: event type + payload (drops `{"part": ...}` wrapping).
-pub type Publish = Arc<dyn Fn(&str, Value) + Send + Sync>;
+///
+/// **为什么是 trait 对象而不是 `Arc<dyn Fn>`（F6）**：背压语义要求「事件队列满
+/// 就 await 等空位」（见 `direct/rest/state/events.rs`：为什么不是加容量、不是
+/// 合帧）。同步闭包表达不了 await —— 两个看着能用的同步替代都不成立：
+/// `Sender::blocking_send` 在 tokio runtime 内**直接 panic**，`thread::sleep`
+/// 轮询会挡住驱动 pump 的 worker 线程（pump 与生产者同在一个 runtime 上，挡住
+/// worker 等于自己制造背压）。所以发布回调必须是 async 的。
+///
+/// 用 `async_trait` 而不是裸 `fn(..) -> BoxFuture`：与仓里既有的做法一致
+/// （`TurnRuntime`、`ToolConfirmationHandler` 都是 `#[async_trait]`），且不必
+/// 在调用点手写生命周期。
+#[async_trait]
+pub trait Publish: Send + Sync {
+    /// 发布一条 part 更新（`message.part.updated`）。
+    async fn publish(&self, etype: &str, data: Value);
+}
 
 /// Streaming model of one assistant message's parts.
 pub struct PartStream {
     message_id: String,
     session_id: String,
     parts: Arc<Mutex<Vec<Value>>>,
-    publish: Publish,
+    publish: Arc<dyn Publish>,
     content_arrived: bool,
     placeholder: Option<Value>,
     /// The currently-open text/reasoning block (closed on type switch / tool).
@@ -37,7 +53,7 @@ impl PartStream {
         message_id: String,
         session_id: String,
         parts: Arc<Mutex<Vec<Value>>>,
-        publish: Publish,
+        publish: Arc<dyn Publish>,
     ) -> Self {
         Self {
             message_id,
@@ -65,7 +81,7 @@ impl PartStream {
     }
 
     /// Close the open block (idempotent): fill `time.end` once, publish once.
-    pub fn close(&mut self) {
+    pub async fn close(&mut self) {
         let Some(blk) = self.open.take() else {
             return;
         };
@@ -96,13 +112,15 @@ impl PartStream {
             }
             let mut blk = blk;
             blk["time"]["end"] = json!(ts);
-            (self.publish)("message.part.updated", json!({ "part": blk }));
+            self.publish
+                .publish("message.part.updated", json!({ "part": blk }))
+                .await;
         }
     }
 
     /// Append a part with adjacency merge; first real content retires the
     /// placeholder.
-    pub fn add(&mut self, part: Value) {
+    pub async fn add(&mut self, part: Value) {
         if !self.content_arrived {
             self.content_arrived = true;
             if let Some(ph) = self.placeholder.take() {
@@ -121,7 +139,9 @@ impl PartStream {
                 let mut hidden = live.unwrap_or(ph);
                 hidden["text"] = json!("");
                 hidden["ignored"] = json!(true);
-                (self.publish)("message.part.updated", json!({ "part": hidden }));
+                self.publish
+                    .publish("message.part.updated", json!({ "part": hidden }))
+                    .await;
             }
         }
 
@@ -133,7 +153,7 @@ impl PartStream {
         // Non-text parts break the stream: close the open text block first so
         // the TUI spinner stops.
         if ptype != "text" && ptype != "reasoning" {
-            self.close();
+            self.close().await;
         }
 
         let is_output_block = ptype == "text"
@@ -144,7 +164,13 @@ impl PartStream {
                 .unwrap_or(false);
 
         // Adjacent same-type merge (output blocks never merge).
-        let merged = {
+        //
+        // **锁不跨 await（F6）**：合并分支要把改好的 part 发布出去，而发布现在是
+        // async 的（背压）。所以先在锁里算出要发布的克隆并**离开锁作用域**，再
+        // await —— 否则 `MutexGuard` 会被编译器判为跨 await 存活，`run_turn` 的
+        // future 就不是 `Send`，`tokio::spawn` 直接编译不过（这条是真被编译器抓
+        // 到的，不是假想的约束）。
+        let (merged, merged_part) = {
             let mut parts = self.parts.lock().unwrap();
             let candidate = ptype == "text" || ptype == "reasoning";
             let can_merge = candidate
@@ -176,12 +202,16 @@ impl PartStream {
                 }
                 let merged = last.clone();
                 self.open = Some(merged.clone());
-                (self.publish)("message.part.updated", json!({ "part": merged }));
-                true
+                (true, Some(merged))
             } else {
-                false
+                (false, None)
             }
         };
+        if let Some(merged) = merged_part {
+            self.publish
+                .publish("message.part.updated", json!({ "part": merged }))
+                .await;
+        }
         if merged {
             return;
         }
@@ -194,7 +224,7 @@ impl PartStream {
                 .map(|o| o.get("type").and_then(Value::as_str) != Some(ptype.as_str()))
                 .unwrap_or(false)
         {
-            self.close();
+            self.close().await;
         }
 
         let mut part = part;
@@ -211,7 +241,9 @@ impl PartStream {
             self.open = Some(part.clone());
         }
         self.parts.lock().unwrap().push(part.clone());
-        (self.publish)("message.part.updated", json!({ "part": part }));
+        self.publish
+            .publish("message.part.updated", json!({ "part": part }))
+            .await;
     }
 
     /// Replace the stored copy of `part` (matched by id) and publish the
@@ -219,7 +251,7 @@ impl PartStream {
     /// Rust clones break that aliasing, so the
     /// finished tool state must be written back explicitly or a later
     /// `GET /session/<sid>/message` hydrates a stale running state.
-    pub fn update_part(&mut self, part: &Value) {
+    pub async fn update_part(&mut self, part: &Value) {
         let id = part.get("id").and_then(Value::as_str).unwrap_or("");
         if id.is_empty() {
             return;
@@ -233,12 +265,14 @@ impl PartStream {
                 *p = part.clone();
             }
         }
-        (self.publish)("message.part.updated", json!({ "part": part }));
+        self.publish
+            .publish("message.part.updated", json!({ "part": part }))
+            .await;
     }
 
     /// Insert a tool output as its own fenced text part right below the tool
     /// part, without depending on TUI-side tool-output visibility.
-    pub fn emit_tool_output(&mut self, prev: &Value, out: &str) {
+    pub async fn emit_tool_output(&mut self, prev: &Value, out: &str) {
         let body = out.trim_end_matches('\n').trim_start_matches('\n');
         let trimmed = body.trim();
         if trimmed.is_empty() || trimmed == "None" || trimmed == "null" {
@@ -268,6 +302,8 @@ impl PartStream {
             "time": { "start": ts, "end": ts },
         });
         self.parts.lock().unwrap().insert(idx, part.clone());
-        (self.publish)("message.part.updated", json!({ "part": part }));
+        self.publish
+            .publish("message.part.updated", json!({ "part": part }))
+            .await;
     }
 }

@@ -95,6 +95,18 @@ pub(crate) fn core_with_rx(settings: Config) -> (Arc<Core>, tokio::sync::mpsc::R
     (Arc::new(Core::new(settings, tx)), rx)
 }
 
+/// `core_with_rx` with an explicit channel capacity.
+///
+/// 溢出行为只有把队列**填满**才看得见：默认 1024 的容量下，测试发几十条帧永远
+/// 碰不到背压。容量必须由测试给，否则「背压不丢帧」这条断言根本没有 teeth。
+pub(crate) fn core_with_rx_capacity(
+    settings: Config,
+    capacity: usize,
+) -> (Arc<Core>, tokio::sync::mpsc::Receiver<Value>) {
+    let (tx, rx) = tokio::sync::mpsc::channel(capacity);
+    (Arc::new(Core::new(settings, tx)), rx)
+}
+
 /// 本地 OpenAI 兼容 `/models` 桩：记录请求原文，返回给定状态与 body。
 pub(crate) fn spawn_models_server(
     status: &'static str,

@@ -20,6 +20,7 @@
 //! Approvals, Core, Events, RuntimeCache, SessionStore, SettingsView}` 全部照旧
 //! 可寻（`rest/mod.rs` 的 `pub use` 一行都没改），调用点无需改动。
 
+mod events;
 mod impls;
 mod views;
 
@@ -91,3 +92,9 @@ impl Core {
 // `safety/hitl.rs` 的测试，会话/消息/part 走 `rest/sessions/tests.rs`，
 // runtime 缓存走 `agent/events/runtime/tests.rs`。所以「测试模块随被测代码走」
 // 在这份文件上意味着：不新造一层测试，也不把那些断言搬过来。
+//
+// **唯一的例外是 `publish` 的背压语义（F6）**：那条性质只在「队列被填满」时才
+// 可观察，而其余测试用的通道容量都是 1024、发几条帧，永远碰不到背压。断言住在
+// `state/events_tests.rs`，由本文件挂进来。
+#[cfg(test)]
+mod events_tests;

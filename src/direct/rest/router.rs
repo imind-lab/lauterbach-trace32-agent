@@ -297,12 +297,14 @@ pub async fn handle_rest(
             write::provider_model_add(core, pid, mid, body)
         }
         ("GET", ["session"]) => sessions::session_list(core),
-        ("POST", ["session"]) => sessions::session_create(core, body),
+        ("POST", ["session"]) => sessions::session_create(core, body).await,
         ("GET", ["session", "status"]) => sessions::session_status(core),
         ("GET", ["session", sid]) => sessions::session_get(core, sid),
-        ("PATCH", ["session", sid]) => sessions::session_update(core, sid, body),
+        ("PATCH", ["session", sid]) => sessions::session_update(core, sid, body).await,
         ("GET", ["session", sid, "message"]) => sessions::session_messages(core, sid),
-        ("POST", ["session", sid, "model"]) => sessions::session_switch_model(core, sid, body),
+        ("POST", ["session", sid, "model"]) => {
+            sessions::session_switch_model(core, sid, body).await
+        }
         ("POST", ["session", sid, "message"]) => sessions::session_prompt(core, sid, body).await,
         ("POST", ["session", sid, "prompt"]) => sessions::session_prompt(core, sid, body).await,
         ("POST", ["session", sid, "abort"]) => sessions::session_abort(core, sid),

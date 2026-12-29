@@ -15,6 +15,7 @@
 
 pub mod consume;
 pub mod placeholder;
+pub mod publish;
 pub mod runtime;
 pub mod shape;
 pub mod turn;

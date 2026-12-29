@@ -28,6 +28,7 @@ use serde_json::Value;
 
 use tokio_util::sync::CancellationToken;
 
+use crate::adk::async_trait;
 use crate::config::Config;
 
 /// 发事件：把一条 opencode v1 事件翻成整条 wire 帧入队。
@@ -35,11 +36,19 @@ use crate::config::Config;
 /// 只做这一件事 —— 事件通道的 `Sender` 不经此 trait 暴露，拿到它的模块就能
 /// 绕过 `legacy_frame` 直接写协议帧（fd1 已重定向到 NUL，帧流是唯一的对外
 /// 通道，绕过它等于绕过线协议契约）。
+#[async_trait]
 pub trait Events: Send + Sync {
     /// Queue a v1 event as a full wire frame (`{"kind":"event","frame":…}`).
-    /// Failed sends are ignored: after the pump exits there is no consumer and
-    /// the process shuts down anyway.
-    fn publish(&self, etype: &str, data: Value);
+    ///
+    /// 背压时**不丢**：队列满就 await 等空位。丢弃曾经只在「pump 已退出、进程
+    /// 反正要停」时才成立，但同一条通道也被 `rest_reply` 以**阻塞** `send` 喂，
+    /// 于是慢渲染端把队列填满时，被丢掉的正是尾部那些终帧 ——
+    /// `session.status idle` / `session.idle`（TUI 的 spinner 靠它收口）、
+    /// `permission.asked`（HITL 卡片），以及 pump 文档赖以成立的 FIFO 顺序。
+    /// 为什么是 await 等空位而不是加容量/合帧/同步阻塞，见 [`super::events`]。
+    ///
+    /// 通道关闭（post-exit）时立即返回、不等待 —— 那条路径仍然丢弃，且那是对的。
+    async fn publish(&self, etype: &str, data: Value);
 }
 
 /// 会话 / 消息 / part 的读写。

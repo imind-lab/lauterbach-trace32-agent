@@ -95,7 +95,7 @@ pub fn session_list(core: &Core) -> (u16, Value) {
 
 /// `POST /session` — create; duplicate id → 400. Emits session.created +
 /// session.updated (FR-7.4).
-pub fn session_create(core: &Core, body: &Value) -> (u16, Value) {
+pub async fn session_create(core: &Core, body: &Value) -> (u16, Value) {
     let raw_id = body
         .get("id")
         .and_then(|v| v.as_str())
@@ -132,11 +132,13 @@ pub fn session_create(core: &Core, body: &Value) -> (u16, Value) {
     core.publish(
         "session.created",
         json!({ "sessionID": sid, "info": sess.clone() }),
-    );
+    )
+    .await;
     core.publish(
         "session.updated",
         json!({ "sessionID": sid, "info": sess.clone() }),
-    );
+    )
+    .await;
     (200, sess)
 }
 
@@ -160,7 +162,7 @@ pub fn session_get(core: &Core, sid: &str) -> (u16, Value) {
 }
 
 /// `PATCH /session/<sid>` — rename; unknown sid → 404 (FR-7.6).
-pub fn session_update(core: &Core, sid: &str, body: &Value) -> (u16, Value) {
+pub async fn session_update(core: &Core, sid: &str, body: &Value) -> (u16, Value) {
     let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("");
     let Some(updated) = core.session_update(sid, |sess| {
         let t = title.trim();
@@ -174,7 +176,8 @@ pub fn session_update(core: &Core, sid: &str, body: &Value) -> (u16, Value) {
     core.publish(
         "session.updated",
         json!({ "sessionID": sid, "info": updated.clone() }),
-    );
+    )
+    .await;
     (200, updated)
 }
 
@@ -227,7 +230,8 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
             },
         );
         if let Some(info) = updated_info {
-            core.publish("session.updated", json!({ "sessionID": sid, "info": info }));
+            core.publish("session.updated", json!({ "sessionID": sid, "info": info }))
+                .await;
         }
     }
     if !core.settings().model_configured() {
@@ -236,12 +240,15 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
         core.publish(
             "tui.command.execute",
             json!({ "command": "provider.connect" }),
-        );
+        )
+        .await;
         core.publish(
             "session.status",
             json!({ "sessionID": sid, "status": { "type": "idle" } }),
-        );
-        core.publish("session.idle", json!({ "sessionID": sid }));
+        )
+        .await;
+        core.publish("session.idle", json!({ "sessionID": sid }))
+            .await;
         return (200, json!({ "ok": true }));
     }
     core.session_ensure(sid, || {
@@ -277,8 +284,10 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
         Arc::new(std::sync::Mutex::new(vec![part.clone()])),
     );
 
-    core.publish("message.updated", json!({ "info": user_info.clone() }));
-    core.publish("message.part.updated", json!({ "part": part }));
+    core.publish("message.updated", json!({ "info": user_info.clone() }))
+        .await;
+    core.publish("message.part.updated", json!({ "part": part }))
+        .await;
 
     // First prompt names the session (first line, 30 chars) when it still
     // carries the placeholder title.
@@ -293,7 +302,8 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
         }
         sess["time"]["updated"] = json!(now_ms());
     });
-    core.publish("session.updated", json!({ "sessionID": sid, "info": info }));
+    core.publish("session.updated", json!({ "sessionID": sid, "info": info }))
+        .await;
 
     // 在飞回合：回显但不 spawn（stderr 是审计通道，TUI 侧落 direct.log）。
     if core.running_contains(sid) {
@@ -318,7 +328,7 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
 
 /// `POST /session/<sid>/model` — 切换会话模型；真实 provider 且未配默认时
 /// 固化全局默认；已有会话即时更新并发布 `session.updated`。
-pub fn session_switch_model(core: &Core, sid: &str, body: &Value) -> (u16, Value) {
+pub async fn session_switch_model(core: &Core, sid: &str, body: &Value) -> (u16, Value) {
     let model = normalize_model(body.get("model"))
         .unwrap_or_else(|| json!({ "providerID": PROVIDER_ID, "modelID": MODEL_ID }));
     write::persist_default_if_unconfigured(core, &model);
@@ -330,7 +340,8 @@ pub fn session_switch_model(core: &Core, sid: &str, body: &Value) -> (u16, Value
         core.publish(
             "session.updated",
             json!({ "sessionID": sid, "info": sess.clone() }),
-        );
+        )
+        .await;
         (200, sess)
     } else {
         (200, json!({ "id": sid, "model": model }))

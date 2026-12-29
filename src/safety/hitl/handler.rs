@@ -117,7 +117,7 @@ impl crate::adk::ToolConfirmationHandler for HitlHandler {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.approvals.pending_perm_insert(&rid, tx);
         self.approvals.pending_perm_meta_insert(&rid, asked.clone());
-        self.events.publish("permission.asked", asked);
+        self.events.publish("permission.asked", asked).await;
 
         let decision = match tokio::time::timeout(self.timeout, rx).await {
             Ok(Ok(reply)) => match parse_reply(&reply) {
@@ -134,10 +134,12 @@ impl crate::adk::ToolConfirmationHandler for HitlHandler {
             // Timeout (or dropped sender): treat as denial, take the card down.
             Ok(Err(_)) | Err(_) => {
                 eprintln!("[direct] permission {rid} timeout");
-                self.events.publish(
-                    "permission.replied",
-                    json!({ "sessionID": sid, "requestID": rid }),
-                );
+                self.events
+                    .publish(
+                        "permission.replied",
+                        json!({ "sessionID": sid, "requestID": rid }),
+                    )
+                    .await;
                 self.approvals.pending_perm_take(&rid);
                 self.approvals.pending_perm_meta_take(&rid);
                 return Err(AdkError::timeout(
@@ -148,10 +150,12 @@ impl crate::adk::ToolConfirmationHandler for HitlHandler {
             }
         };
         // Take the card down (idempotent cleanup).
-        self.events.publish(
-            "permission.replied",
-            json!({ "sessionID": sid, "requestID": rid }),
-        );
+        self.events
+            .publish(
+                "permission.replied",
+                json!({ "sessionID": sid, "requestID": rid }),
+            )
+            .await;
         self.approvals.pending_perm_take(&rid);
         self.approvals.pending_perm_meta_take(&rid);
         Ok(decision)

@@ -70,6 +70,7 @@ use crate::direct::rest::{Core, Events, RuntimeCache, SessionStore};
 use crate::direct::shape;
 use crate::direct::translate::{PartStream, Publish, ToolPairing};
 
+use super::publish::CorePublish;
 use super::{DiffState, consume_event, ensure_adk_session, ensure_runtime, placeholder_become};
 
 use crate::adk::async_trait;
@@ -129,13 +130,14 @@ fn session_model(core: &Core, sid: &str) -> Option<Value> {
 
 /// Advance `session.time.updated` and publish `session.updated` (the TUI
 /// treats a stale session timestamp as "QUEUED" residue).
-fn touch_session(core: &Core, sid: &str) {
+async fn touch_session(core: &Core, sid: &str) {
     let Some(info) = core.session_update(sid, |sess| {
         sess["time"]["updated"] = json!(shape::now_ms());
     }) else {
         return;
     };
-    core.publish("session.updated", json!({ "sessionID": sid, "info": info }));
+    core.publish("session.updated", json!({ "sessionID": sid, "info": info }))
+        .await;
 }
 
 /// Replace the stored copy of the assistant message (matched by id) with the
@@ -151,16 +153,19 @@ fn writeback_message(core: &Core, sid: &str, asst: &Value) {
 /// close the stream, stamp `time.completed`, publish, touch the session,
 /// then idle. Missing any step leaves the TUI message unfinished.
 async fn finish_contract(core: &Arc<Core>, sid: &str, asst: &mut Value, stream: &mut PartStream) {
-    stream.close();
+    stream.close().await;
     asst["time"]["completed"] = json!(shape::now_ms());
     writeback_message(core, sid, asst);
-    core.publish("message.updated", json!({ "info": asst.clone() }));
-    touch_session(core, sid);
+    core.publish("message.updated", json!({ "info": asst.clone() }))
+        .await;
+    touch_session(core, sid).await;
     core.publish(
         "session.status",
         json!({ "sessionID": sid, "status": { "type": "idle" } }),
-    );
-    core.publish("session.idle", json!({ "sessionID": sid }));
+    )
+    .await;
+    core.publish("session.idle", json!({ "sessionID": sid }))
+        .await;
 }
 
 /// User abort: keep the generated parts, mark the message aborted and idle
@@ -168,8 +173,8 @@ async fn finish_contract(core: &Arc<Core>, sid: &str, asst: &mut Value, stream: 
 async fn finish_cancelled(core: &Arc<Core>, sid: &str, asst: &mut Value, stream: &mut PartStream) {
     let mut p = stream.new_part("text");
     p["text"] = json!("\n⏹ 已取消（用户中止执行）\n");
-    stream.add(p);
-    stream.close();
+    stream.add(p).await;
+    stream.close().await;
     asst["time"]["completed"] = json!(shape::now_ms());
     asst["error"] = json!({
         "type": "error",
@@ -178,13 +183,16 @@ async fn finish_cancelled(core: &Arc<Core>, sid: &str, asst: &mut Value, stream:
         "message": "用户中止执行",
     });
     writeback_message(core, sid, asst);
-    core.publish("message.updated", json!({ "info": asst.clone() }));
-    touch_session(core, sid);
+    core.publish("message.updated", json!({ "info": asst.clone() }))
+        .await;
+    touch_session(core, sid).await;
     core.publish(
         "session.status",
         json!({ "sessionID": sid, "status": { "type": "idle" } }),
-    );
-    core.publish("session.idle", json!({ "sessionID": sid }));
+    )
+    .await;
+    core.publish("session.idle", json!({ "sessionID": sid }))
+        .await;
 }
 
 /// Runtime bring-up failure: the placeholder becomes an error marker, then
@@ -199,7 +207,7 @@ async fn startup_failed(
     err: &str,
 ) {
     eprintln!("[direct] turn {sid}: agent 启动失败: {err}");
-    placeholder_become(core, cell, ph, &format!("❌ agent 启动失败：{err}"), true);
+    placeholder_become(core, cell, ph, &format!("❌ agent 启动失败：{err}"), true).await;
     finish_contract(core, sid, asst, stream).await;
 }
 
@@ -342,25 +350,25 @@ async fn run_turn_inner(
         .unwrap_or("")
         .to_string();
     core.message_append(sid, asst.clone());
-    core.publish("message.updated", json!({ "info": asst.clone() }));
+    core.publish("message.updated", json!({ "info": asst.clone() }))
+        .await;
     core.publish(
         "session.status",
         json!({ "sessionID": sid, "status": { "type": "working" } }),
-    );
+    )
+    .await;
 
     // 2. placeholder: appended to the part table directly, then registered
     //    with the stream so first real content retires it.
     let cell: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     core.part_insert(&msg_id, cell.clone());
-    let publish = {
-        let core = core.clone();
-        Arc::new(move |t: &str, d: Value| core.publish(t, d)) as Publish
-    };
+    let publish = Arc::new(CorePublish(core.clone())) as Arc<dyn Publish>;
     let mut stream = PartStream::new(msg_id.clone(), sid.to_string(), cell.clone(), publish);
     let mut ph = stream.new_part("text");
     ph["text"] = json!(PLACEHOLDER_START);
     cell.lock().unwrap().push(ph.clone());
-    core.publish("message.part.updated", json!({ "part": ph.clone() }));
+    core.publish("message.part.updated", json!({ "part": ph.clone() }))
+        .await;
     stream.set_placeholder(ph.clone());
 
     // 3. runtime bring-up (MCP connect + agent assembly), cached per sid.
@@ -369,7 +377,7 @@ async fn run_turn_inner(
         startup_failed(core, sid, &mut asst, &mut stream, &cell, &ph, &err).await;
         return;
     }
-    placeholder_become(core, &cell, &ph, PLACEHOLDER_READY, false);
+    placeholder_become(core, &cell, &ph, PLACEHOLDER_READY, false).await;
 
     // If the turn was aborted while the runtime was starting, finish as
     // cancelled without touching the model.
@@ -466,11 +474,13 @@ async fn run_turn_inner(
                 let mut p = stream.new_part("text");
                 p["text"] = json!(format!("\n[agent 错误] {err}"));
                 p["error"] = json!(true);
-                stream.add(p);
+                stream.add(p).await;
                 finish_contract(core, sid, &mut asst, &mut stream).await;
                 return;
             }
-            Some(Ok(event)) => consume_event(&mut stream, &mut pairing, &mut seen, &event),
+            Some(Ok(event)) => {
+                consume_event(&mut stream, &mut pairing, &mut seen, &event).await;
+            }
         }
     }
 

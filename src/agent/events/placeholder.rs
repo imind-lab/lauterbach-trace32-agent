@@ -19,7 +19,7 @@ pub(crate) fn session_model(core: &Core, sid: &str) -> Option<Value> {
 /// Mutate the placeholder part in the parts table and publish the update
 /// (the reference mutates the single aliased dict; here the cell copy is the
 /// source of truth for later hydrations).
-pub fn placeholder_become(
+pub async fn placeholder_become(
     core: &Core,
     cell: &Arc<Mutex<Vec<Value>>>,
     ph: &Value,
@@ -40,5 +40,6 @@ pub fn placeholder_become(
     {
         *p = updated.clone();
     }
-    core.publish("message.part.updated", json!({ "part": updated }));
+    core.publish("message.part.updated", json!({ "part": updated }))
+        .await;
 }

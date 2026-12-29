@@ -20,12 +20,12 @@ use super::shape::{Diff, DiffState, part_to_v1, route_parts};
 /// running tool part (paired by call id, FIFO by name); function response →
 /// finish the paired part (or build a standalone completed part) + tool
 /// output block.
-fn consume_material(stream: &mut PartStream, pairing: &mut ToolPairing, m: Diff) {
+async fn consume_material(stream: &mut PartStream, pairing: &mut ToolPairing, m: Diff) {
     match m {
         Diff::Text { kind, text } => {
             let mut p = stream.new_part(kind);
             p["text"] = json!(text);
-            stream.add(p);
+            stream.add(p).await;
         }
         Diff::Part(part) => {
             let name = part
@@ -45,7 +45,7 @@ fn consume_material(stream: &mut PartStream, pairing: &mut ToolPairing, m: Diff)
             tp["tool"] = json!(format!(" {name}"));
             tp["state"] = tool_state_running(&name, Some(&args));
             pairing.register(&call_id, &name, tp.clone());
-            stream.add(tp);
+            stream.add(tp).await;
         }
         Diff::FunctionResponse {
             call_id,
@@ -57,7 +57,7 @@ fn consume_material(stream: &mut PartStream, pairing: &mut ToolPairing, m: Diff)
                 Some(mut prev) => {
                     let st = prev.get("state").cloned().unwrap_or_else(|| json!({}));
                     prev["state"] = finished_state(&st, &name, None, &out);
-                    stream.update_part(&prev);
+                    stream.update_part(&prev).await;
                     prev
                 }
                 None => {
@@ -67,17 +67,17 @@ fn consume_material(stream: &mut PartStream, pairing: &mut ToolPairing, m: Diff)
                     tp["tool"] = json!(format!(" {name}"));
                     tp["state"] =
                         finished_state(&tool_state_running(&name, None), &name, None, &out);
-                    stream.add(tp.clone());
+                    stream.add(tp.clone()).await;
                     tp
                 }
             };
-            stream.emit_tool_output(&prev, &out);
+            stream.emit_tool_output(&prev, &out).await;
         }
     }
 }
 
 /// Translate one adk event into PartStream material and consume it.
-pub fn consume_event(
+pub async fn consume_event(
     stream: &mut PartStream,
     pairing: &mut ToolPairing,
     seen: &mut DiffState,
@@ -91,6 +91,6 @@ pub fn consume_event(
         .unwrap_or_default();
     let material = route_parts(seen, event.llm_response.partial, &parts);
     for m in material {
-        consume_material(stream, pairing, m);
+        consume_material(stream, pairing, m).await;
     }
 }

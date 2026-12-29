@@ -3,33 +3,45 @@
 //! `part_stream` / `tool_pairing` 四个模块，所以这里仍是一个测试模块。
 
 use super::*;
+use crate::adk::async_trait;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
 type PubLog = Arc<Mutex<Vec<(String, Value)>>>;
 
-fn recorder() -> (PubLog, Publish) {
-    let log: PubLog = Arc::new(Mutex::new(Vec::new()));
-    let log2 = log.clone();
-    (
-        log,
-        Arc::new(move |t: &str, d: Value| log2.lock().unwrap().push((t.to_string(), d))),
-    )
+/// 记录型 [`Publish`]：把发布出去的 (type, data) 收进一个 `Vec` 供断言。
+struct Recorder(PubLog);
+
+#[async_trait]
+impl Publish for Recorder {
+    async fn publish(&self, t: &str, d: Value) {
+        self.0.lock().unwrap().push((t.to_string(), d));
+    }
 }
 
-fn stream(message_id: &str, parts: Arc<Mutex<Vec<Value>>>, publish: Publish) -> PartStream {
+fn recorder() -> (PubLog, Arc<dyn Publish>) {
+    let log: PubLog = Arc::new(Mutex::new(Vec::new()));
+    (log.clone(), Arc::new(Recorder(log)) as Arc<dyn Publish>)
+}
+
+fn stream(
+    message_id: &str,
+    parts: Arc<Mutex<Vec<Value>>>,
+    publish: Arc<dyn Publish>,
+) -> PartStream {
     PartStream::new(message_id.into(), "ses1".into(), parts, publish)
 }
 
 // 1) 相邻同类 text 合并成一个 part 且只发一次更新；跨类型（text→reasoning）
 //    先收口前块补 time.end；``` 开头块不参与合并；工具 part 打断文本块。
-#[test]
-fn partstream_merge_rules() {
+#[tokio::test]
+async fn partstream_merge_rules() {
     let parts = Arc::new(Mutex::new(Vec::new()));
     let (log, publish) = recorder();
     let mut s = stream("m1", parts.clone(), publish);
-    s.add(json!({"id":"p1","type":"text","text":"hel","time":{"start":1}}));
-    s.add(json!({"id":"p2","type":"text","text":"lo"}));
+    s.add(json!({"id":"p1","type":"text","text":"hel","time":{"start":1}}))
+        .await;
+    s.add(json!({"id":"p2","type":"text","text":"lo"})).await;
     {
         let parts = parts.lock().unwrap();
         assert_eq!(parts.len(), 1);
@@ -37,44 +49,52 @@ fn partstream_merge_rules() {
         assert_eq!(parts[0]["text"], "hello");
         assert_eq!(parts[0]["id"], "p1"); // 保留首 part 的 id
     }
-    let guard = log.lock().unwrap();
-    // p1 相关更新恰好两次：add 初始 publish + 合并后 publish（都保留首 id）
-    let updates: Vec<_> = guard
-        .iter()
-        .filter(|(t, d)| t == "message.part.updated" && d["part"]["id"] == "p1")
-        .collect();
+    // 锁不跨 await（clippy `await_holding_lock` 抓的就是这条）：先在锁里把要断言
+    // 的值拷出来，再放锁。
+    let updates: Vec<(String, Value)> = {
+        let guard = log.lock().unwrap();
+        // p1 相关更新恰好两次：add 初始 publish + 合并后 publish（都保留首 id）
+        guard
+            .iter()
+            .filter(|(t, d)| t == "message.part.updated" && d["part"]["id"] == "p1")
+            .cloned()
+            .collect()
+    };
     assert_eq!(updates.len(), 2);
     assert_eq!(
         updates[1].1["part"]["text"], "hello",
         "第二次更新必须携带合并后的文本"
     );
-    drop(guard);
 
     // text → reasoning 跨类型：前块收口补 time.end
-    s.add(json!({"id":"p3","type":"reasoning","text":"think"}));
+    s.add(json!({"id":"p3","type":"reasoning","text":"think"}))
+        .await;
     {
         let parts = parts.lock().unwrap();
         assert_eq!(parts.len(), 2);
     }
-    let log = log.lock().unwrap();
-    assert!(
-        log.iter().any(|(t, d)| {
+    // 同上：锁不跨 await。
+    let saw_end: bool = {
+        let guard = log.lock().unwrap();
+        guard.iter().any(|(t, d)| {
             t == "message.part.updated"
                 && d["part"]["id"] == "p1"
                 && d["part"]["time"]["end"].is_number()
-        }),
-        "跨类型必须先给前块补 time.end"
-    );
-    drop(log);
+        })
+    };
+    assert!(saw_end, "跨类型必须先给前块补 time.end");
 
     // ``` 开头块不参与合并（输出块独立成 part）；独立 parts 隔离消息
     let parts2 = Arc::new(Mutex::new(Vec::new()));
     let mut s2 = stream("m2", parts2.clone(), recorder().1);
-    s2.add(json!({"id":"a","messageID":"m2","sessionID":"ses1","type":"text","text":"head"}));
+    s2.add(json!({"id":"a","messageID":"m2","sessionID":"ses1","type":"text","text":"head"}))
+        .await;
     s2.add(
         json!({"id":"b","messageID":"m2","sessionID":"ses1","type":"text","text":"```\ncode\n```"}),
-    );
-    s2.add(json!({"id":"c","messageID":"m2","sessionID":"ses1","type":"text","text":"tail"}));
+    )
+    .await;
+    s2.add(json!({"id":"c","messageID":"m2","sessionID":"ses1","type":"text","text":"tail"}))
+        .await;
     let ids: Vec<String> = parts2
         .lock()
         .unwrap()
@@ -90,9 +110,11 @@ fn partstream_merge_rules() {
     // 工具 part 打断文本块：后续 text 不再合并进之前的块
     let parts3 = Arc::new(Mutex::new(Vec::new()));
     let mut s3 = stream("m3", parts3.clone(), recorder().1);
-    s3.add(json!({"id":"x","messageID":"m3","sessionID":"ses1","type":"text","text":"one"}));
-    s3.add(json!({"id":"y","messageID":"m3","sessionID":"ses1","type":"tool","state":{"status":"running"}}));
-    s3.add(json!({"id":"z","messageID":"m3","sessionID":"ses1","type":"text","text":"two"}));
+    s3.add(json!({"id":"x","messageID":"m3","sessionID":"ses1","type":"text","text":"one"}))
+        .await;
+    s3.add(json!({"id":"y","messageID":"m3","sessionID":"ses1","type":"tool","state":{"status":"running"}})).await;
+    s3.add(json!({"id":"z","messageID":"m3","sessionID":"ses1","type":"text","text":"two"}))
+        .await;
     let blocks: Vec<String> = parts3
         .lock()
         .unwrap()
@@ -107,8 +129,8 @@ fn partstream_merge_rules() {
 }
 
 // 2) 占位：首个真实内容到达 → parts 里移除占位 + 发布 text="" ignored=true 副本
-#[test]
-fn placeholder_cleared_on_first_content() {
+#[tokio::test]
+async fn placeholder_cleared_on_first_content() {
     let parts = Arc::new(Mutex::new(vec![json!({
         "id": "ph", "messageID": "m1", "sessionID": "ses1",
         "type": "text", "text": "思考中…", "time": {"start": 99},
@@ -116,7 +138,7 @@ fn placeholder_cleared_on_first_content() {
     let (log, publish) = recorder();
     let mut s = stream("m1", parts.clone(), publish);
     s.set_placeholder(parts.lock().unwrap()[0].clone());
-    s.add(json!({"id":"r1","type":"text","text":"real"}));
+    s.add(json!({"id":"r1","type":"text","text":"real"})).await;
     {
         let parts = parts.lock().unwrap();
         assert_eq!(parts.len(), 1, "占位必须被移除");
@@ -135,8 +157,8 @@ fn placeholder_cleared_on_first_content() {
 //    的 text，不经过 add）再 add 首个真实内容，仍必须按 **id** 退役它——
 //    按值匹配会因文本被改写而失联，新 part 会与占位相邻合并、`error` 等
 //    字段被丢弃（M3 场景 5 实锤：错误 part 并进 🤔 且丢 error 键）。
-#[test]
-fn placeholder_retired_by_id_after_host_rewrite() {
+#[tokio::test]
+async fn placeholder_retired_by_id_after_host_rewrite() {
     let parts = Arc::new(Mutex::new(vec![json!({
         "id": "ph", "messageID": "m1", "sessionID": "ses1",
         "type": "text", "text": "⏳ 启动中…",
@@ -152,7 +174,7 @@ fn placeholder_retired_by_id_after_host_rewrite() {
     let mut err = s.new_part("text");
     err["text"] = json!("\n[agent 错误] boom");
     err["error"] = json!(true);
-    s.add(err);
+    s.add(err).await;
     {
         let parts = parts.lock().unwrap();
         assert_eq!(parts.len(), 1, "改写后的占位同样必须被移除");
@@ -178,8 +200,8 @@ fn placeholder_retired_by_id_after_host_rewrite() {
 }
 
 // 3) 输出块：emit_tool_output 插到本工具 part 之后（id 排序位）、``` 围栏、正文 strip
-#[test]
-fn tool_output_block_insertion() {
+#[tokio::test]
+async fn tool_output_block_insertion() {
     let parts = Arc::new(Mutex::new(vec![
         json!({"id":"prt_00000000000000001","messageID":"m1","sessionID":"ses1","type":"tool"}),
         json!({"id":"prt_09999999999999999","messageID":"m1","sessionID":"ses1","type":"text","text":"later"}),
@@ -187,7 +209,7 @@ fn tool_output_block_insertion() {
     let (log, publish) = recorder();
     let mut s = stream("m1", parts.clone(), publish);
     let prev = json!({"id":"prt_00000000000000001","type":"tool"});
-    s.emit_tool_output(&prev, "D:0x20000000 data");
+    s.emit_tool_output(&prev, "D:0x20000000 data").await;
     {
         let parts = parts.lock().unwrap();
         assert_eq!(parts.len(), 3);
@@ -211,23 +233,23 @@ fn tool_output_block_insertion() {
     );
 }
 
-#[test]
-fn emit_tool_output_skips_empty_none_null_and_tail_append() {
+#[tokio::test]
+async fn emit_tool_output_skips_empty_none_null_and_tail_append() {
     let parts = Arc::new(Mutex::new(vec![json!({"id":"p_tool","type":"tool"})]));
     let (log, publish) = recorder();
     let mut s = stream("m1", parts.clone(), publish);
     let prev = json!({"id":"p_tool","type":"tool"});
-    s.emit_tool_output(&prev, "");
-    s.emit_tool_output(&prev, "  \n ");
-    s.emit_tool_output(&prev, "None");
-    s.emit_tool_output(&prev, "  null  ");
+    s.emit_tool_output(&prev, "").await;
+    s.emit_tool_output(&prev, "  \n ").await;
+    s.emit_tool_output(&prev, "None").await;
+    s.emit_tool_output(&prev, "  null  ").await;
     {
         let parts = parts.lock().unwrap();
         assert_eq!(parts.len(), 1, "空/None/null 输出不得插入");
     }
     assert_eq!(log.lock().unwrap().len(), 0);
     // 无 next → 追加到末尾
-    s.emit_tool_output(&prev, "tail-out");
+    s.emit_tool_output(&prev, "tail-out").await;
     {
         let parts = parts.lock().unwrap();
         assert_eq!(parts.len(), 2);
@@ -286,8 +308,8 @@ fn toolpairing_callid_then_name_queue() {
 
 // 7) update_part：按 id 写回 parts 表 + publish（Python 列表元素别名在
 //    Rust 克隆语义下必须显式写回，否则 GET /message 读到过期的 running 态）
-#[test]
-fn update_part_writes_back_and_publishes() {
+#[tokio::test]
+async fn update_part_writes_back_and_publishes() {
     let parts = Arc::new(Mutex::new(vec![json!({
         "id": "prt_00000000000000001", "messageID": "m1", "sessionID": "ses1",
         "type": "tool", "state": {"status": "running"},
@@ -298,7 +320,7 @@ fn update_part_writes_back_and_publishes() {
         "id": "prt_00000000000000001", "messageID": "m1", "sessionID": "ses1",
         "type": "tool", "state": {"status": "completed", "output": "ok"},
     });
-    s.update_part(&done);
+    s.update_part(&done).await;
     {
         let parts = parts.lock().unwrap();
         assert_eq!(parts[0]["state"]["status"], "completed");
@@ -348,14 +370,15 @@ fn tool_state_running_shape() {
 }
 
 // 跨类型收口走 close：幂等、补一次 end、publish 一次
-#[test]
-fn close_idempotent_publishes_end_once() {
+#[tokio::test]
+async fn close_idempotent_publishes_end_once() {
     let parts = Arc::new(Mutex::new(Vec::new()));
     let (log, publish) = recorder();
     let mut s = stream("m1", parts.clone(), publish);
-    s.add(json!({"id":"p1","type":"text","text":"abc","time":{"start":5}}));
-    s.close();
-    s.close();
+    s.add(json!({"id":"p1","type":"text","text":"abc","time":{"start":5}}))
+        .await;
+    s.close().await;
+    s.close().await;
     let log = log.lock().unwrap();
     let end_events: Vec<_> = log
         .iter()
