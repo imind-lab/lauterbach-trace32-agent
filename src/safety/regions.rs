@@ -67,11 +67,21 @@ impl MemoryRegion {
 
 /// Parse an address from a JSON value (FR-2.2).
 ///
+/// The numeric tail must parse exactly the way the broker's `parse_int` does
+/// (tool-spec.md §整数文本解析): `0x`/`0X` hex, `0b` binary, `0o` octal, **no
+/// prefix is decimal**, underscores rejected. A leading `+` is accepted (the
+/// broker allows a sign before or after the radix prefix); a negative value is
+/// rejected here because an address cannot be negative.
+///
 /// - `Number` integers pass through as their decimal value.
-/// - `String` may carry a 1-2 letter access prefix (`D:`, `P:`, `ND:` ...).
-///   `0x`-prefixed strings have underscores stripped before hex parsing; bare
-///   strings are parsed as hex *without* stripping underscores (so `dead_beef`
-///   is not mistaken for an address).
+/// - `String` may carry a 1-2 letter access prefix (`D:`, `P:`, `ND:` ...),
+///   which is stripped before the numeric tail is parsed.
+///
+/// Deliberate asymmetry: underscores *are* stripped inside a prefixed radix
+/// (`0x0800_0000` is the conventional spelling of a memory map constant and the
+/// broker's rejection of it is a config-authoring error, not a safety
+/// divergence). They are **never** stripped in the unprefixed form, where
+/// `dead_beef` / `1_000` must fail closed rather than resolve to an address.
 pub fn parse_address(raw: &Value) -> Option<u64> {
     match raw {
         Value::Number(n) => n.as_i64().and_then(|v| u64::try_from(v).ok()),
@@ -97,18 +107,42 @@ fn parse_address_str(raw: &str) -> Option<u64> {
         }
         _ => s,
     };
-    if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
-        let cleaned: String = hex.chars().filter(|&c| c != '_').collect();
-        if cleaned.is_empty() {
-            return None;
-        }
-        return u64::from_str_radix(&cleaned, 16).ok();
-    }
-    // Bare string: hex, but underscores are NOT stripped (avoid `dead_beef`).
-    if body.contains('_') {
+    // A leading sign may sit before the radix prefix (`+0x10`) or after it
+    // (`0x+10`); the broker accepts both. Only `+` survives — see the note
+    // below on rejecting negatives.
+    let (body, neg) = match body.strip_prefix('-') {
+        Some(rest) => (rest, true),
+        None => (body.strip_prefix('+').unwrap_or(body), false),
+    };
+    // Underscores only survive inside an explicit radix prefix (see the note on
+    // `parse_address`); a bare `_` anywhere means "not an address".
+    let (radix, digits, strip_underscores) =
+        if let Some(h) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+            (16, h, true)
+        } else if let Some(b) = body.strip_prefix("0b").or_else(|| body.strip_prefix("0B")) {
+            (2, b, true)
+        } else if let Some(o) = body.strip_prefix("0o").or_else(|| body.strip_prefix("0O")) {
+            (8, o, true)
+        } else {
+            // No prefix → decimal (the broker's rule). A bare string that is not
+            // plain digits is not an address: `dead_beef` must not become one.
+            if body.contains('_') || !body.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            (10, body, false)
+        };
+    // The broker allows the sign after the prefix too (`0x-1`); an address may
+    // not be negative, so reject rather than wrap.
+    let digits = digits.strip_prefix(['+', '-']).unwrap_or(digits);
+    if neg || digits.is_empty() {
         return None;
     }
-    u64::from_str_radix(body, 16).ok()
+    let cleaned: String = if strip_underscores {
+        digits.chars().filter(|&c| c != '_').collect()
+    } else {
+        digits.to_string()
+    };
+    u64::from_str_radix(&cleaned, radix).ok()
 }
 
 /// A user-supplied region config entry (start/end may be int or hex string).
@@ -193,14 +227,52 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// **纠正（2026-12-29 评审波 group 1 / F4）**：改前是
+    /// `assert_eq!(parse_address(&json!("2000")), Some(0x2000)); // bare hex`。
+    ///
+    /// 那条断言钉的是 bug 本身：broker 的 `parse_int` 规则（tool-spec.md §整数文本解析）
+    /// 是「`0x`/`0X` 十六进制、`0b` 二进制、`0o` 八进制、**无前缀为十进制**」，
+    /// 而 `Address::from_string` 的数值段正是走 `parse_int`。所以裸串 `"2000"`
+    /// 在 broker 那边是十进制 2000（`0x7D0`），本仓此前读成 `0x2000`（8192）——
+    /// 保护区判定与 broker 实际写入地址分家。
     #[test]
-    fn parse_hex_and_prefix() {
+    fn bare_decimal_matches_broker_parse_int() {
+        // 裸数字串 = 十进制（与 `Value::Number` 的十进制直通一致）。
+        assert_eq!(parse_address(&json!("2000")), Some(2000));
+        assert_eq!(parse_address(&json!("2000")), Some(0x7D0));
+        assert_eq!(parse_address(&json!("D:2000")), Some(2000));
+        // 纯十进制串（>9，无 a-f 字母）此前按 hex 读，同样纠正。
+        assert_eq!(parse_address(&json!("8192")), Some(8192));
+    }
+
+    /// 带前缀的三种进制（broker `parse_int` 全部接受）+ 下划线一律拒绝。
+    #[test]
+    fn prefixed_radices_and_underscore_rejection() {
+        // 0x / 0X 十六进制
         assert_eq!(parse_address(&json!("0x20000000")), Some(0x2000_0000));
+        assert_eq!(parse_address(&json!("0X20000000")), Some(0x2000_0000));
         assert_eq!(parse_address(&json!("D:0x20000000")), Some(0x2000_0000));
         assert_eq!(parse_address(&json!("P:0x8000")), Some(0x8000));
         assert_eq!(parse_address(&json!("ND:0x1000")), Some(0x1000));
-        assert_eq!(parse_address(&json!("2000")), Some(0x2000)); // bare hex
-        assert_eq!(parse_address(&json!("0x0800_0000")), Some(0x0800_0000)); // underscore stripped
+        assert_eq!(parse_address(&json!("0x0800_0000")), Some(0x0800_0000)); // 0x 段下划线剥离
+        // 0b 二进制 / 0o 八进制（broker 接受，改前本仓整个拒绝）
+        assert_eq!(parse_address(&json!("0b1000")), Some(8));
+        assert_eq!(parse_address(&json!("0B1000")), Some(8));
+        assert_eq!(parse_address(&json!("0b1000_0011")), Some(0b1000_0011));
+        assert_eq!(parse_address(&json!("0o777")), Some(511));
+        assert_eq!(parse_address(&json!("0O777")), Some(511));
+        // 带前缀进制的下划线与 `0x` 同样剥离（`0b1_0` == `0b10` == 2）
+        assert_eq!(parse_address(&json!("0b1_0")), Some(2));
+        assert_eq!(parse_address(&json!("0o7_7")), Some(63));
+        // 下划线在「无前缀」进制里一律拒绝（`1_000` broker 报错；`dead_beef` 不是地址）
+        assert_eq!(parse_address(&json!("2_000")), None);
+        // 符号：broker `parse_int` 接受 `+`/`-`（地址层另有一道「非负」检查）。
+        // 这里直接拒绝负号 —— 地址不可能为负，拒绝是 fail-closed 的一侧；
+        // `+` 与 broker 一致地放行。
+        assert_eq!(parse_address(&json!("+0x10")), Some(0x10));
+        assert_eq!(parse_address(&json!("+2000")), Some(2000));
+        assert_eq!(parse_address(&json!("-0x10")), None);
+        assert_eq!(parse_address(&json!("-2000")), None);
     }
 
     #[test]
