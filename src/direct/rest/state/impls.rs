@@ -123,12 +123,28 @@ impl SessionStore for Core {
 
     fn message_replace_last(&self, sid: &str, old_id: &str, new: &Value) {
         let mut msgs = self.messages.lock().unwrap();
+        // 不匹配时**不改表**是对的（乱改比不改更糟：会把别的消息顶掉），但改前
+        // 这条分支什么都不说，于是「写回没生效」在日志里完全看不出来 ——
+        // `writeback_message` 静默 no-op 后，assistant 消息永远没有
+        // `time.completed`，而排查时没有任何线索。stderr 是本项目的审计通道。
+        let last_id = msgs
+            .get(sid)
+            .and_then(|l| l.last())
+            .and_then(|m| m.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("<none>")
+            .to_string();
         if let Some(list) = msgs.get_mut(sid)
             && let Some(last) = list.last_mut()
             && last.get("id").and_then(Value::as_str) == Some(old_id)
         {
             *last = new.clone();
+            return;
         }
+        let new_id = new.get("id").and_then(Value::as_str).unwrap_or("<none>");
+        eprintln!(
+            "[direct] message writeback skipped for {sid}: last is {last_id}, expected {old_id} (wanted to write {new_id})"
+        );
     }
 
     fn parts_of(&self, msg_id: &str) -> Vec<Value> {

@@ -257,6 +257,42 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
         s
     });
 
+    // 在飞回合：busy 守卫**必须在记录之前**（F9）。
+    //
+    // 改前这里在记录并发布 user 消息之后，于是两个后果：(a) 这条 prompt 被丢掉、
+    // 只留一行 stderr，用户以为指令被执行了；(b) 更严重的是消息表被污染 —— busy
+    // prompt 把 user 消息 append 到 assistant 消息**之后**，在飞回合结束时
+    // `writeback_message` → `message_replace_last` 看到 `list.last_mut()` 是那条
+    // user 消息，id 比对失败、写回静默 no-op，assistant 消息永远拿不到
+    // `time.completed`，`GET /session/S/message` 重建出一条卡在未完成渲染态的消息。
+    //
+    // 丢弃路径必须让 TUI 有东西可反应：静默 200 是最坏结果。这里发一条
+    // `session.error`（TUI 的错误通道）说明这条没被受理，并且**不动消息表** ——
+    // 在飞回合的写回因此不受影响。
+    //
+    // `name` 用 `UnknownError` 而**不是** `MessageAbortedError`：TUI 对后者是
+    // **静默**的 —— `app.tsx:1042` 见到 `MessageAbortedError` 直接 return，
+    // toast 不弹（那个名字留给「用户自己按了 Esc」，那里静默是对的）。这条是
+    // 「你的指令没被受理」，用户必须看得见，所以走 TUI 会显示的那条路。
+    if core.running_contains(sid) {
+        eprintln!("[direct] turn busy {sid}");
+        core.publish(
+            "session.error",
+            json!({
+                "sessionID": sid,
+                "error": {
+                    "name": "UnknownError",
+                    "data": { "message": "会话忙：上一条指令仍在执行，本条未受理" },
+                },
+            }),
+        )
+        .await;
+        return (
+            409,
+            json!({ "error": "session busy: previous turn still running" }),
+        );
+    }
+
     let user_id = shape::new_id("msg");
     let now = now_ms();
     let mut user_raw = json!({
@@ -305,11 +341,7 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
     core.publish("session.updated", json!({ "sessionID": sid, "info": info }))
         .await;
 
-    // 在飞回合：回显但不 spawn（stderr 是审计通道，TUI 侧落 direct.log）。
-    if core.running_contains(sid) {
-        eprintln!("[direct] turn busy {sid}");
-        return (200, user_info);
-    }
+    // busy 守卫已移到记录之前（F9）—— 这里不再需要第二次检查。
     let token = CancellationToken::new();
     core.running_insert(sid, token);
     // Task 3: 回合编排走 `TurnRuntime` 接缝。生产实现是 `AgentRuntimeSeam`：

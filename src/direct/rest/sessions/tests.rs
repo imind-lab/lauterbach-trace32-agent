@@ -1,10 +1,12 @@
 //! `sessions` 端点的测试（Backend Modularization Task 4：从 `rest/mod.rs` 的
 //! `mod tests` 搬入，断言逐字不变）。
 //!
-//! 两组断言对象：
+//! 三组断言对象：
 //! - `turn_and_prompt` —— 「未配置模型不是错误」与 busy 防重入：未配置时弹
 //!   `/connect` 引导后立即 idle、不落消息、不 spawn 回合；同一会话已有在飞回合时
 //!   不 spawn 第二个；abort 无在飞回合回 `aborted=false`。
+//! - `busy_guard` —— busy 守卫的**顺序**（F9）：被丢弃的 prompt 不得污染在飞回合
+//!   的消息写回，且必须让 TUI 有东西可反应。
 //! - `session_model` —— 会话模型切换 / prompt 携带模型 / 建会话默认模型对：
 //!   落盘 `config.json`、更新会话、发布 `session.updated`。
 
@@ -76,8 +78,18 @@ mod turn_and_prompt {
         assert_eq!(c.running_len(), 0, "不得 spawn 回合");
     }
 
-    /// 同一会话已有在飞回合：仍回显 user 消息，但不再 spawn 第二个回合
-    /// （stderr 审计行 `[direct] turn busy {sid}`，TUI 侧可见于 direct.log）。
+    /// 同一会话已有在飞回合：不 spawn 第二个回合，且这条 prompt **不落消息表**
+    /// （F9 纠正）。
+    ///
+    /// **纠正（2026-12-29 评审波 group 2 / F9）**：改前这条断言是
+    /// `assert_eq!(st, 200)` + `assert_eq!(arr.len(), 2, "每次 prompt 都回显一条")`
+    /// —— 它钉的正是 bug 本身。busy 守卫当时在记录**之后**，于是被丢弃的 prompt
+    /// 仍然把 user 消息 append 到表尾，把在飞回合的 assistant 消息挤出
+    /// `message_replace_last` 的匹配位：写回静默 no-op，assistant 消息永远拿不到
+    /// `time.completed`。回显一条用户指令却什么都不做，本身就是「静默 200」这个
+    /// 最坏结果。
+    ///
+    /// 现在：守卫在记录之前，busy 时回 409 + 一条 `session.error`，消息表不动。
     #[tokio::test]
     async fn prompt_twice_busy_does_not_spawn_second_turn() {
         let (c, _rx) = core_with_rx(cfg(Some("probe-model"), "openai"));
@@ -91,17 +103,21 @@ mod turn_and_prompt {
                 &json!({"text":"hi"}),
             )
             .await;
-            assert_eq!(st, 200);
-            assert_eq!(b["role"], "user", "busy 时仍回显 user 消息");
+            assert_eq!(st, 409, "busy 时这条 prompt 未被受理，必须回可区分状态码");
+            assert!(
+                b["error"].as_str().unwrap_or("").contains("busy"),
+                "409 的 body 要说明原因：{b}"
+            );
         }
         assert_eq!(c.running_len(), 1, "busy 时不得 spawn 第二个回合");
         let (_, msgs) =
             handle_rest(&c, "GET", "/session/ses_b/message", &json!({}), &json!({})).await;
         let arr = msgs.as_array().unwrap();
-        assert_eq!(arr.len(), 2, "每次 prompt 都回显一条");
-        // 回显 wire 形状：info 是 v1 消息、parts 走 part 表。
-        assert_eq!(arr[0]["info"]["role"], "user");
-        assert_eq!(arr[0]["parts"][0]["text"], "hi");
+        assert_eq!(
+            arr.len(),
+            0,
+            "busy 丢弃不得写消息表 —— 写了就会挤掉在飞回合的写回目标"
+        );
     }
 
     /// abort：无在飞回合 → aborted=false；有 → cancel 并回 true。
@@ -119,6 +135,146 @@ mod turn_and_prompt {
         assert_eq!(st, 200);
         assert_eq!(b["aborted"], true);
         assert!(tok.is_cancelled(), "abort 必须取消在飞回合的 token");
+    }
+}
+
+/// busy 守卫的**顺序**（F9）。
+///
+/// 改前 `session_prompt` 先记录并发布 user 消息，**再**查 busy 守卫；守卫命中就
+/// 直接 `return (200, user_info)`，既不 spawn 回合也不发任何终帧。两个后果：
+///
+/// (a) 在飞回合期间到达的 prompt 被丢掉，只留一行 stderr，用户的指令永远没被回答；
+/// (b) 更糟的是消息表被污染：busy prompt 把 user 消息 append 到 assistant 消息
+///     **之后**，于是在飞回合结束时 `writeback_message` → `message_replace_last`
+///     看到 `list.last_mut()` 是那条 **user** 消息，id 比对失败、写回静默 no-op ——
+///     assistant 消息永远拿不到 `time.completed`。`GET /session/S/message` 于是
+///     要重建一条卡在「未完成渲染态」的消息，正是 `writeback_message` 自己的注释
+///     说它存在的理由。
+#[cfg(test)]
+mod busy_guard {
+    use super::*;
+    use crate::direct::rest::SessionStore;
+
+    /// 在飞回合期间到达的 prompt 不得污染在飞回合的消息写回：assistant 消息
+    /// 必须仍然拿到 `time.completed`。
+    #[tokio::test]
+    async fn busy_prompt_does_not_corrupt_running_turn_writeback() {
+        let (c, _rx) = core_with_rx(cfg(Some("probe-model"), "openai"));
+        let sid = "ses_busy";
+        c.session_ensure(sid, || shape::make_session(Some(sid), None));
+
+        // 在飞回合：先落一条 assistant 消息（`run_turn_inner` 第 1 步做的事），
+        // 再插入 token 表示回合在飞。
+        let asst_id = "msg_asst";
+        let asst = json!({
+            "id": asst_id,
+            "sessionID": sid,
+            "role": "assistant",
+            "time": { "created": 1_000u64 },
+        });
+        c.message_append(sid, asst.clone());
+        c.running_insert(sid, CancellationToken::new());
+
+        // 在飞回合期间来一条 prompt。
+        let (st, _) = handle_rest(
+            &c,
+            "POST",
+            &format!("/session/{sid}/message"),
+            &json!({}),
+            &json!({"text": "插队的话"}),
+        )
+        .await;
+        // 409 而不是 200：这条 prompt 没被受理，静默 200 会让用户以为执行了。
+        assert_eq!(st, 409, "busy 丢弃必须回可区分的状态码");
+
+        // 在飞回合收尾：写回带 `time.completed` 的 assistant 消息。
+        let mut finished = asst.clone();
+        finished["time"]["completed"] = json!(2_000u64);
+        c.message_replace_last(sid, asst_id, &finished);
+
+        // 写回必须生效：消息表最后一条是**带 completed 的 assistant**，不是插队的
+        // user 消息。
+        let (_, msgs) = handle_rest(
+            &c,
+            "GET",
+            &format!("/session/{sid}/message"),
+            &json!({}),
+            &json!({}),
+        )
+        .await;
+        let arr = msgs.as_array().unwrap();
+        let last = arr.last().expect("消息表非空");
+        assert_eq!(
+            last["info"]["id"], asst_id,
+            "busy prompt 不得把 user 消息挤到表尾，否则在飞回合的写回 no-op"
+        );
+        assert!(
+            last["info"]["time"]["completed"].is_number(),
+            "assistant 消息必须拿到 time.completed，否则 TUI 重建时卡在未完成态：{}",
+            last["info"]
+        );
+    }
+
+    /// 被丢弃的 prompt 必须让 TUI 有东西可反应 —— 静默 200 是最坏结果。
+    #[tokio::test]
+    async fn busy_prompt_emits_a_frame_the_tui_can_react_to() {
+        let (c, mut rx) = core_with_rx(cfg(Some("probe-model"), "openai"));
+        let sid = "ses_busy2";
+        c.running_insert(sid, CancellationToken::new());
+        let (st, _) = handle_rest(
+            &c,
+            "POST",
+            &format!("/session/{sid}/message"),
+            &json!({}),
+            &json!({"text": "插队的话"}),
+        )
+        .await;
+        assert_eq!(st, 409);
+
+        let mut error_name = String::new();
+        let mut saw_reactable = false;
+        while let Ok(f) = rx.try_recv() {
+            if f["frame"]["payload"]["type"].as_str() == Some("session.error") {
+                saw_reactable = true;
+                error_name = f["frame"]["payload"]["properties"]["error"]["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+            }
+        }
+        assert!(
+            saw_reactable,
+            "busy 丢弃必须发出 TUI 可反应的帧（session.error），静默 200 会让用户以为指令被执行了"
+        );
+        // **name 必须是 TUI 会显示的那个**：`app.tsx:1042` 对
+        // `MessageAbortedError` 直接 return（toast 不弹）—— 那个名字留给「用户
+        // 自己按了 Esc」。这条是「你的指令没被受理」，用户必须看得见。
+        assert_ne!(
+            error_name, "MessageAbortedError",
+            "TUI 对 MessageAbortedError 静默（app.tsx:1042），用它等于发了一个没人看的帧"
+        );
+        assert!(
+            !error_name.is_empty(),
+            "session.error 必须带 error.name（TUI 的 errorMessage 靠它取文案）"
+        );
+    }
+
+    /// `message_replace_last` 的 id 不匹配分支必须无副作用（表不变）。
+    ///
+    /// 这条钉的是「写回失败是静默的」这件事的边界：不匹配时不改表是对的（乱改会
+    /// 更糟），但**必须能从外部观察到它没改** —— 否则「写回没生效」在日志与消息
+    /// 表里都看不出来。
+    #[test]
+    fn message_replace_last_mismatch_is_observable() {
+        let (c, _rx) = core_with_rx(cfg(None, "openai"));
+        let sid = "ses_mismatch";
+        c.message_append(sid, json!({"id": "msg_a", "role": "user"}));
+        c.message_append(sid, json!({"id": "msg_b", "role": "assistant"}));
+        // 拿一个**不**在表尾的 id 去替换：必须无副作用。
+        c.message_replace_last(sid, "msg_a", &json!({"id": "msg_a", "role": "assistant"}));
+        let msgs = c.messages_of(sid);
+        assert_eq!(msgs.len(), 2, "id 不匹配不得改动表");
+        assert_eq!(msgs[1]["id"], "msg_b", "表尾必须原样");
     }
 }
 
@@ -203,6 +359,18 @@ mod session_model {
         assert_eq!(read_cfg(&home)["model"], "p/m");
     }
 
+    /// prompt 携带模型：更新会话 + 落盘全局默认 + 发布 `session.updated`。
+    ///
+    /// **纠正（2026-12-29 评审波 group 2 / F9）**：改前这条测试靠
+    /// `c.running_insert("ses_p", tok)` 制造 busy 来「阻止真正 spawn 回合」，因为
+    /// busy 路径当时**也会**回显 user 消息、也做模型落盘 —— 于是它可以借 busy
+    /// 短路掉回合。F9 把守卫移到记录之前后，busy 路径不再落消息，这条借道就断了
+    /// （实测红：409 != 200）。
+    ///
+    /// 现在改成不借道：不插 token，让回合真的 spawn。这条测试的断言对象是
+    /// **模型落盘/更新/事件**，与回合是否跑起来无关；而 spawn 出来的回合在
+    /// `ensure_runtime` 就会因为连不上 MCP 而失败（`mcpServers.json` 不存在），
+    /// 不会碰模型端点，所以断言依然稳定。
     #[tokio::test]
     async fn session_prompt_model_updates_session_and_persists_default() {
         let home = tmp_home("prompt-model");
@@ -223,9 +391,6 @@ mod session_model {
         assert_eq!(st, 200);
         while rx.try_recv().is_ok() {}
 
-        // 阻止真正 spawn 回合（busy guard）：只验证模型落盘/更新/事件与回显。
-        let tok = CancellationToken::new();
-        c.running_insert("ses_p", tok);
         let (st, b) = handle_rest(
             &c,
             "POST",
