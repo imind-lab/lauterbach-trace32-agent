@@ -466,8 +466,21 @@ async fn ensure_runtime(
     effective_settings.model = Some(effective.model.clone());
     effective_settings.openai_base_url = effective.base_url.clone();
     effective_settings.openai_api_key = effective.api_key.clone();
-    let rt = crate::agent::assemble(&effective_settings, toolsets, policy, hitl)
-        .map_err(|e| format!("agent 装配失败：{e}"))?;
+    let rt = crate::agent::assemble(
+        &effective_settings,
+        toolsets,
+        policy,
+        hitl,
+        // The turn's own token: adk snapshots it at build time, so without this
+        // a cancel would only drop our future while the tool call ran on.
+        core.running
+            .lock()
+            .unwrap()
+            .get(sid)
+            .cloned()
+            .unwrap_or_default(),
+    )
+    .map_err(|e| format!("agent 装配失败：{e}"))?;
     eprintln!("[direct] 会话模型 → {}", effective.label);
     let rt = Arc::new(rt);
     core.agents

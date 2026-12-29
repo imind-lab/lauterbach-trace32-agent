@@ -2,7 +2,7 @@
 //!
 //! Drives the real `trace32-agent --direct` binary through the NDJSON pipe:
 //! hello handshake → server.connected → rest/rest_reply id correlation → bad
-//! frame resilience → clean quit.
+//! frame resilience → clean quit → server.instance.disposed on shutdown.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
@@ -328,4 +328,161 @@ fn cli_one_smoke() {
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("[m1] would run: 读一下 0x20000000"));
+}
+
+/// CLAUDE.md 「stdin 逐行 UTF-8 解码」: a malformed byte (Windows GBK / a
+/// half-typed Chinese path) must decode as U+FFFD and NEVER end the frame
+/// stream. `BufReader::read_line` returned `Err(InvalidData)` here, which broke
+/// the loop and stranded the TUI with no `rest_reply` until its 30 s timeout.
+#[test]
+fn invalid_utf8_on_stdin_does_not_break_frame_stream() {
+    let dir = std::env::temp_dir().join("t32_invalid_utf8_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_trace32-agent"))
+        .arg("--direct")
+        .env("T32_DIRECT_CWD", &dir)
+        .env("TRACE32_LOG_DIR", &dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+
+    // Drain the handshake so we can see replies unambiguously.
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap(); // hello
+    for _ in 0..5 {
+        line.clear();
+        out.read_line(&mut line).unwrap();
+        let f: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        if f["kind"] == "event" && f["frame"]["payload"]["type"] == "server.connected" {
+            break;
+        }
+    }
+
+    // Frame carrying raw GBK bytes: 寄存器 in GBK is C4 E3 C6 F7 D1 C7.
+    // This is exactly the byte sequence a Chinese Windows system produces.
+    let mut payload: Vec<u8> = Vec::new();
+    payload.extend_from_slice(br#"{"kind":"rest","id":42,"method":"GET","path":"/config""#);
+    payload.extend_from_slice(b",\"q\":\"\xc4\xe3\xc6\xf7\xd1\xc7\"");
+    payload.extend_from_slice(br#","query":{},"body":{}}"#);
+    payload.push(b'\n');
+    stdin.write_all(&payload).unwrap();
+    stdin.flush().unwrap();
+
+    // The backend must survive the bad bytes and still answer id 42.
+    let mut reply = None;
+    for _ in 0..40 {
+        line.clear();
+        let n = out.read_line(&mut line).unwrap();
+        if n == 0 {
+            break; // stream ended -> backend died
+        }
+        if let Ok(f) = serde_json::from_str::<serde_json::Value>(line.trim())
+            && f["kind"] == "rest_reply"
+            && f["id"] == 42
+        {
+            reply = Some(f);
+            break;
+        }
+    }
+    let reply = reply.expect("backend answered id=42 after invalid UTF-8 (stream survived)");
+    assert_eq!(reply["status"], 200, "bad bytes must not corrupt the reply");
+
+    // And a subsequent frame must still work: the loop is still alive.
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({"kind":"rest","id":43,"method":"GET","path":"/agent","query":{},"body":{}})
+    )
+    .unwrap();
+    let mut saw_43 = false;
+    for _ in 0..40 {
+        line.clear();
+        if out.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        if let Ok(f) = serde_json::from_str::<serde_json::Value>(line.trim())
+            && f["kind"] == "rest_reply"
+            && f["id"] == 43
+        {
+            saw_43 = true;
+            break;
+        }
+    }
+    assert!(saw_43, "frame loop still alive after invalid UTF-8");
+
+    // Graceful quit must still land.
+    writeln!(stdin, "{{\"kind\":\"quit\"}}").unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "clean quit after invalid UTF-8");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// CLAUDE.md 「直连协议契约」: the TUI's event path has no reconnect/timeout —
+/// when the backend dies the subscribed handler simply stops receiving, leaving
+/// a frozen UI. The TUI's `server.instance.disposed` handler (sync.tsx) is the
+/// designed death signal: it re-bootstraps, which fails against a dead backend
+/// and exits with a visible error. The backend must therefore publish
+/// `server.instance.disposed` before it shuts down, so the TUI is told instead
+/// of left hanging.
+#[test]
+fn quit_publishes_server_instance_disposed() {
+    let dir = std::env::temp_dir().join("t32_disposed_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_trace32-agent"))
+        .arg("--direct")
+        .env("T32_DIRECT_CWD", &dir)
+        .env("TRACE32_LOG_DIR", &dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+
+    // Drain the handshake (hello + server.connected).
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap(); // hello
+    for _ in 0..5 {
+        line.clear();
+        out.read_line(&mut line).unwrap();
+        let f: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        if f["kind"] == "event" && f["frame"]["payload"]["type"] == "server.connected" {
+            break;
+        }
+    }
+
+    // Quit, then keep reading until EOF: the disposed event must arrive BEFORE
+    // the stream closes, not after.
+    writeln!(stdin, "{{\"kind\":\"quit\"}}").unwrap();
+    let mut saw_disposed = false;
+    loop {
+        line.clear();
+        if out.read_line(&mut line).unwrap() == 0 {
+            break; // EOF
+        }
+        if let Ok(f) = serde_json::from_str::<serde_json::Value>(line.trim())
+            && f["kind"] == "event"
+            && f["frame"]["payload"]["type"] == "server.instance.disposed"
+        {
+            saw_disposed = true;
+            break;
+        }
+    }
+    assert!(
+        saw_disposed,
+        "backend must publish server.instance.disposed before exiting so the TUI is not left hanging"
+    );
+
+    let status = child.wait().unwrap();
+    assert!(status.success(), "clean quit after disposed event");
+    let _ = std::fs::remove_dir_all(&dir);
 }

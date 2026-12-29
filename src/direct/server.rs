@@ -25,7 +25,7 @@ use crate::direct::rest::{Core, handle_rest};
 use crate::direct::shape;
 
 #[cfg(unix)]
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
 
 /// Serializes all protocol writes (FR-8.1: one lock for every frame write).
@@ -255,29 +255,40 @@ pub async fn run_server() -> i32 {
     // failed write signals the stdin pump via `exit` so the process stops.
     let pump = tokio::spawn(event_pump(rx, writer, exit_rx.clone(), exit_tx.clone()));
 
-    // stdin pump (FR-8.3): lossy UTF-8 line loop; stops on quit/EOF or when
-    // the event pump reports a write failure.
-    let mut stdin = BufReader::new(tokio::io::stdin());
-    let mut line = String::new();
-    loop {
+    // stdin pump (FR-8.3): read RAW BYTES and decode lossily per line.
+    //
+    // `BufReader::read_line` returns `Err(InvalidData)` on malformed UTF-8,
+    // which used to break this loop and strand the TUI (no `quit`, no
+    // `rest_reply`, 30 s timeout). CLAUDE.md requires bad bytes become U+FFFD
+    // and never end the frame stream, so accumulate bytes and hand them to
+    // `LossyLineReader`. Stops on quit/EOF or when the pump reports failure.
+    let mut stdin = tokio::io::stdin();
+    let mut reader = protocol::LossyLineReader::new();
+    let mut chunk = [0u8; 8192];
+    'read: loop {
         tokio::select! {
             changed = exit_rx.changed() => {
                 let _ = changed; // pump failed or sibling exit: stop
                 break;
             }
-            res = stdin.read_line(&mut line) => {
-                match res {
-                    Ok(0) => break, // EOF: graceful exit, same as a quit frame
-                    Ok(_) => {
-                        if process_line(&core, &tx, &line).await == Flow::Quit {
-                            break;
-                        }
-                        line.clear();
+            res = stdin.read(&mut chunk) => {
+                let n = match res {
+                    Ok(0) => break 'read, // EOF: graceful exit, same as quit
+                    Ok(n) => n,
+                    Err(_) => break 'read,
+                };
+                reader.push(&chunk[..n]);
+                while let Some(line) = reader.next_line() {
+                    if process_line(&core, &tx, &line).await == Flow::Quit {
+                        break 'read;
                     }
-                    Err(_) => break,
                 }
             }
         }
+    }
+    // Flush a trailing frame that arrived without a final newline.
+    if let Some(line) = reader.finish() {
+        let _ = process_line(&core, &tx, &line).await;
     }
     // M3 Task 10: graceful shutdown — cancel in-flight turns (each turn
     // finishes its own aborted-message contract via the token's `select!`
@@ -295,6 +306,16 @@ pub async fn run_server() -> i32 {
     for rt in &runtimes {
         rt.close_all().await;
     }
+
+    // Death signal for the TUI: its event path has no reconnect or timeout, so
+    // a silently exiting backend would leave the UI frozen with no error. The
+    // TUI's `server.instance.disposed` handler (sync.tsx) re-bootstraps, which
+    // fails against a dead backend and exits with a visible error — that is the
+    // designed recovery. Publish it through the pump so it lands before EOF.
+    core.publish(
+        "server.instance.disposed",
+        json!({ "directory": shape::directory() }),
+    );
 
     // Signal the pump (it drains what is still queued), then wait for it.
     let _ = exit_tx.send(true);

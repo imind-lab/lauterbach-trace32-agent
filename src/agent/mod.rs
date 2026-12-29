@@ -10,6 +10,8 @@ pub mod prompt;
 
 use std::sync::Arc;
 
+use tokio_util::sync::CancellationToken;
+
 use crate::adk::model::{OpenAICompatible, OpenAICompatibleConfig};
 use crate::adk::runner::Runner;
 use crate::adk::session::InMemorySessionService;
@@ -51,11 +53,19 @@ impl AgentRuntime {
 
 /// Wire an OpenAI-compatible model, policy, HITL handler and toolsets into a
 /// runner. Returns a human-readable reason on failure.
+///
+/// `cancel` is the in-flight turn's cancellation token. adk reads it at build
+/// time (`Runner::start` snapshots `RunConfig::cancellation_token`), so a
+/// runtime built without one gets a token nobody can ever fire: cancelling the
+/// turn would drop our future while adk ran the tool call to completion — a
+/// hardware write the user believed they had stopped. Pass the turn's token so
+/// adk honours the cancel mid-stream.
 pub fn assemble(
     settings: &Config,
     toolsets: Vec<McpToolset<AdkClientHandler>>,
     policy: Arc<TierPolicy>,
     hitl: Arc<HitlHandler>,
+    cancel: CancellationToken,
 ) -> Result<AgentRuntime, String> {
     let model = settings
         .model
@@ -80,13 +90,15 @@ pub fn assemble(
         .agent(Arc::new(agent))
         .session_service(Arc::new(InMemorySessionService::new()))
         .tool_policy(policy.clone())
+        // Hand the turn's token to adk: it snapshots this at build time, so a
+        // runtime built without one gets a token nobody can ever fire, and a
+        // cancel would drop our future while adk ran the tool call to
+        // completion (a hardware write the user believed they had stopped).
+        .cancellation_token(cancel)
         .run_config(crate::adk::RunConfig {
             tool_confirmation_handler: Some(hitl.clone()),
             // Fail-closed: a confirmation that outlives the handler's own
             // 300 s timeout must deny, not fall through undecided.
-            // (`tool_confirmation_timeout` stays at the adk default 300 s,
-            // which equals `HitlHandler::new`'s own timeout — both are the
-            // denial point, the handler's Err wins the race either way.)
             deny_on_confirmation_timeout: true,
             ..crate::adk::RunConfig::default()
         })
