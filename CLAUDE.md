@@ -83,7 +83,8 @@ TUI 侧 `direct.ts` 只认一条 NDJSON 管道；Rust 后端必须实现 `direct
 | `T32_BACKEND_BIN` | Rust 后端可执行文件路径（适配后的 `direct.ts` spawn 用；不设则用 PATH 上的 `trace32-agent`） |
 | `T32_DIRECT_CWD` | 后端工作目录（TUI workspace，`mcpServers.json` 相对它解析） |
 | `T32_TUI_BIN` | **已废弃**（文档化废弃：单文件二进制随 agent-tui 迁移废除，本仓从未实现）；启动器固定走 `bun src/index.ts` |
-| `T32_SERVERS` / `T32_PROFILE` | MCP 配置路径 / 权限档位 |
+| `T32_SERVERS` | MCP 配置路径 |
+| ~~`T32_PROFILE`~~ | **不存在**（2026-12-29 文档修正）：后端只读 `TRACE32_PROFILE`（见下表）。此前本行把 `T32_PROFILE` 写成权限档位，照它设的运维会**静默留在 `readonly`**。要么改文档（本行），要么让代码也认 `T32_PROFILE` —— 选前者：`T32_*` 前缀在本仓专指「传给 broker 的连接参数」，档位属于 `TRACE32_*` 家族，加别名会让两套命名彻底混掉 |
 | `TRACE32_LOG_DIR` | 后端 stderr 日志目录（`direct.log`，TUI 全屏绘制，stderr 不能进终端） |
 | `T32_DIRECT_STATE` / `TUI_STATUS` | per-workspace 状态（同机并发实例隔离；`TUI_STATUS` 是 agent-tui 通用化后的名字，原名 `T32_TUI_STATUS`） |
 
@@ -149,9 +150,13 @@ agent-tui/       # agent-tui 前端库（git submodule @ tag v0.1.3，bun worksp
 
 | 档位 | 允许 | 拦截/审批 |
 |---|---|---|
-| `readonly`（默认） | 只读：`read_* get_* list_* query_* search_* dump_* snapshot disassemble backtrace ping` | 一切写、断点、执行 |
-| `control` | 只读 + 断点/单步/go/run_until/reset/step/break_ | 写寄存器/内存/变量；执行类经 HITL |
+| `readonly`（默认） | 只读类 + Docs/Connect 类（见下「分类规则」） | 一切写、断点、执行、Practice |
+| `control` | 只读 + 断点/单步/go/run_until/reset_cpu/step/break_ | 写寄存器/内存/变量；Practice；执行类经 HITL |
 | `full` | 全部 | `write_register`/PRACTICE 审批；`write_memory_typed`/`write_variable` **仅目标地址落入受保护区才审批**（RAM 放行）；`go`/`run_until` 确认 |
+
+**分类规则（2026-12-29 起，F3）**：`get_` / `read_` / `list_` 等**前缀不再单独决定类别** —— broker 的分类表（`lauterbach-trace32-mcp` `src/catalog/*.rs` 的 `PolicyClass` + `docs/tool-spec.md` §工具分类）是唯一事实来源，精确名命中**先于**前缀规则。最要紧的一条：`get_window_content` 是 **Practice**（它的 `command` 参数是任意 PRACTICE 命令），所以它**不再**在 `readonly` / `control` 档放行。判据钉在 `src/safety/category.rs` 的 `BROKER_PRACTICE` 全量表测试上：broker 的 9 个 Practice 工具一个都不许落 Read 或 Unknown。
+
+**表里的名字与 broker 的对账状态**（2026-12-29 复核）：`reset_cpu` / `manage_instances` 已补进 Exec 表（此前落 Unknown 被硬拒）；`run_lua_script` / `run_skill_script` / `snoop_pc` / `stop_practice_script` 已补进 Practice 表（此前同样不可达）。本仓 `EXEC` 表里的 `reset` **不是** broker 的名字（broker 叫 `reset_cpu`），作为既有约定名保留 —— 多一个 Exec 名不放宽任何档位。以下 5 个名字 broker **根本不暴露**，留在表里是死条目（不放宽档位，但会误导读者）：`clear_breakpoint`、`record_experience`、`write_project_file`、`trace32_read_doc`、`trace32_read_hints`。**尚未删除**：删条目属于行为变更，需要单独一轮带测试的改动，不在本波文档修正范围内。
 
 实现要点：
 

@@ -42,9 +42,11 @@ TRACE32_E2E_REALHW=1 cargo test --test e2e_realhw -- --ignored --nocapture
 
 | 档位 | 允许 | 拦截/审批 |
 |---|---|---|
-| `readonly`（默认） | 只读工具 | 一切写、断点、执行 |
-| `control` | 只读 + 断点/单步/go/reset | 写寄存器/内存/变量；执行类经 HITL 审批 |
+| `readonly`（默认） | 只读类工具（读内存/寄存器/变量、符号查询、快照、反汇编、backtrace、`ping`） | 一切写、断点、执行、PRACTICE |
+| `control` | 只读 + 断点/单步/go/run_until/reset_cpu | 写寄存器/内存/变量；PRACTICE；执行类经 HITL 审批 |
 | `full` | 全部 | `write_register`/PRACTICE 审批；`write_memory_typed`/`write_variable` 仅目标地址落入受保护区才审批；`go`/`run_until` 确认 |
+
+**工具名前后缀不决定权限**：分类以 broker（`lauterbach-trace32-mcp`）自己的分类表为准，精确名优先于前缀。例如 `get_window_content` 尽管叫 `get_`，它执行任意 PRACTICE 命令，因此归 PRACTICE 类，在 `readonly` / `control` 档**不放行**。表里没有的工具名一律拒绝（fail-closed）。
 
 受保护区（Flash/RO/reserved，STM32-like 默认表）写拦截、工具分类 fail-closed、审批 once/always/reject。
 
