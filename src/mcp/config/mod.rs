@@ -222,6 +222,9 @@ pub fn apply_connection_env_defaults(servers: &mut [ServerConfig], settings: &Co
         let defaults = [
             ("T32_HOST", settings.host.clone()),
             ("T32_PORT", settings.port.to_string()),
+            // F15: broker 也读 T32_PROTOCOL（缺省 TCP）；不注入则非 TCP
+            // 链路静默回退，两端都无告警。显式 env 值优先（entry().or_insert）。
+            ("T32_PROTOCOL", settings.protocol.clone()),
             ("T32SYS", settings.t32sys.display().to_string()),
             ("T32_SYS", settings.t32sys.display().to_string()),
         ];

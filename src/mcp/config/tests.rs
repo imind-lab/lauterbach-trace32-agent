@@ -282,6 +282,7 @@ fn connection_env_defaults_do_not_override_explicit() {
     let mut settings = crate::config::load(&|_| None, &tmp, &tmp).unwrap();
     settings.host = "1.2.3.4".into();
     settings.port = 23456;
+    settings.protocol = "GPIB".into();
     settings.t32sys = std::path::PathBuf::from("/opt/t32");
     settings.hints = Some(std::path::PathBuf::from("/hints"));
     let mut servers = vec![ServerConfig {
@@ -289,7 +290,10 @@ fn connection_env_defaults_do_not_override_explicit() {
         transport: Transport::Stdio,
         command: vec!["x".into()],
         url: None,
-        env: BTreeMap::from([("T32_HOST".into(), "explicit".into())]),
+        env: BTreeMap::from([
+            ("T32_HOST".into(), "explicit".into()),
+            ("T32_PROTOCOL".into(), "explicit-proto".into()),
+        ]),
         headers: BTreeMap::new(),
     }];
     apply_connection_env_defaults(&mut servers, &settings);
@@ -300,6 +304,12 @@ fn connection_env_defaults_do_not_override_explicit() {
     assert_eq!(
         servers[0].env.get("T32_PORT").map(String::as_str),
         Some("23456")
+    );
+    // F15: T32_PROTOCOL 也必须注入（改前只注入 host/port/t32sys，broker 永远拿
+    // 不到协议设置，非 TCP 链路静默回退 TCP）。显式值不被覆盖。
+    assert_eq!(
+        servers[0].env.get("T32_PROTOCOL").map(String::as_str),
+        Some("explicit-proto")
     );
     assert_eq!(
         servers[0].env.get("T32SYS").map(String::as_str),
@@ -312,6 +322,31 @@ fn connection_env_defaults_do_not_override_explicit() {
     assert_eq!(
         servers[0].env.get("T32_HINTS").map(String::as_str),
         Some("/hints")
+    );
+    fs::remove_dir_all(&tmp).ok();
+}
+
+/// F15 另一半：server 未显式给 `T32_PROTOCOL` 时，缺省值（config 默认 `TCP`、
+/// 或如上测试被改写的值）必须被注入——否则非 TCP 用户设了 `T32_PROTOCOL`
+/// 环境变量后端解析了、存了，spawn broker 时却不带它。
+#[test]
+fn connection_env_injects_protocol_when_absent() {
+    let tmp = std::env::temp_dir().join(format!("mcp5_{}", std::process::id()));
+    fs::create_dir_all(&tmp).unwrap();
+    let mut settings = crate::config::load(&|_| None, &tmp, &tmp).unwrap();
+    settings.protocol = "USB".into();
+    let mut servers = vec![ServerConfig {
+        name: "s".into(),
+        transport: Transport::Stdio,
+        command: vec!["x".into()],
+        url: None,
+        env: BTreeMap::new(),
+        headers: BTreeMap::new(),
+    }];
+    apply_connection_env_defaults(&mut servers, &settings);
+    assert_eq!(
+        servers[0].env.get("T32_PROTOCOL").map(String::as_str),
+        Some("USB")
     );
     fs::remove_dir_all(&tmp).ok();
 }
