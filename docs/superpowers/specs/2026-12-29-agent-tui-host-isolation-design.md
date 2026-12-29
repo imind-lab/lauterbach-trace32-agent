@@ -11,12 +11,12 @@ agent-tui 是 opencode v1.19.5 全树 vendored 进 git 的 fork（骨架 commit 
 1. **裁剪后死代码**：第一轮裁剪（server/acp/provider/account/agent/session 大部，~380 文件）之后，残留孤儿 import、残留分支、不可达文件，靠 grep 判不准（包入口文件经 package.json exports 被消费，源码图里「无人 import」≠ 死）。
 2. **「我改过的」和「上游的」分不开**：fork 的改动散在 ~25 个文件里，其中 ~16 个是**嵌在上游文件内部**的改动。升级时这 16 个文件要逐行对照，是升级成本的主要来源，也是「哪些是品牌改动、哪些是上游自带」最容易看混的地方。
 
-目标：把 fork 的**品牌/宿主改动**从上游文件里收编进一个明确的隔离层，让上游文件恢复逐字节上游态；升级清单从「~16 个文件逐行对照」缩成「隔离层 + 几行接线 + 一类单独标注的升级适配」。
+目标：把 fork 的**品牌/宿主改动**从上游文件里收编进一个明确的隔离层，让上游文件恢复逐字节上游态（**活常量除外——见「验收标准」里 2026-12-29 的修正**）；升级清单从「~16 个文件逐行对照」缩成「隔离层 + 几行接线 + 一类单独标注的升级适配」。
 
 ## 目标 / 非目标 / 反目标
 
 **目标**
-- fork 的品牌/宿主逻辑全部住进隔离层（自有文件），上游文件恢复逐字节上游态。
+- fork 的品牌/宿主逻辑全部住进隔离层（自有文件），上游文件恢复逐字节上游态。**修正（2026-12-29，Task 6）**：逐字节态只对「fork 改动是死副本」的文件成立；被生产代码读取的**活常量**做不到，只能收到「上游文件内无 fork 品牌字面值、只剩 import/re-export 接线」这一档。当前仅 `packages/opencode/src/cli/ui.ts` 属此例外（`logo()` 活读 `BRAND_NAME`）。
 - **保留 logo 显示真图片的逻辑**（`ImageRenderable` + `logo-pixels.ts`，Kitty/Sixel 真 PNG、回退真彩色块字符）——这是要保留的核心功能，不是清理对象。
 - 死代码经可达性分析判定后删除，判定方法可重复（不靠一次性 grep）。
 - 升级清单重构：品牌/宿主改动与 opentui 升级适配**分类标注**，升级时一眼可辨。
@@ -65,6 +65,7 @@ agent-tui 是 opencode v1.19.5 全树 vendored 进 git 的 fork（骨架 commit 
 2. **fork 改动面实测 25 个文件**（`git diff --numstat 593ec8a..HEAD`，排除纯删除与 logo-pixels.ts）：
    - **fork 自有新增（9，已干净）**：brand.ts、logo-pixels.ts、script-name.ts、plugin-host.ts、plugin-spec.ts、index.test.ts、logo.png、generate-logo-pixels.py、stub-backend.ts（+ 协议测试 tests/direct-protocol.test.ts）。
    - **品牌/宿主嵌上游（~12，要收编）**：home.tsx（logo 宽度/间距/TUI_STATUS）、component/logo.tsx（ImageRenderable 实现）、logo.ts、util/presentation.ts（中性化文案）、theme/index.ts + context/theme.tsx（owner 参数——见下例外）、app.tsx（exiting 标志）、context/exit.tsx、direct.ts、attach.ts、ui.ts、index.ts、config/plugin.ts。
+     **注（2026-12-29，Task 6 复盘）**：上面这份清单当时**低估**了「嵌在上游文件里的品牌逻辑」——它把 `ui.ts` 归进了这一栏，但随后的关键发现（见下）与 ledger 的「唯一嵌在上游文件里的品牌逻辑是 presentation.ts 的 3 行」都把它漏掉了。Task 6 实测 `cli/ui.ts` 带着 fork 就地改值的 `BRAND_NAME`，已搬进 `packages/opencode/src/cli/host/brand.ts`，上游文件只剩两行接线。`ui.ts` 与 `util/presentation.ts` 的区别在于前者是**活常量**（`logo()` 读它），故只能收到「无字面值 + 接线」这一档，不能逐字节恢复。
    - **opentui 升级适配（被迫改上游，见下）**：SyntaxStyle owner 参数、requestAnimationFrame polyfill、setTerminalTitle InvalidPhase、keymap 注册路径、box padding、FrameBufferRenderable 退役。
 3. **opentui 升级适配挪不进隔离层**：这些是 opentui 库 API 变了被迫改的，调用点就在上游文件内部（如 `theme/index.ts` 的 `generateSyntax(theme, owner)` 加参数）。硬搬进隔离层等于没隔离。**裁定：升级适配类保留在上游文件内，但在升级清单里单独标成「升级适配」一类，与品牌改动分开。** 用户已确认此划分。
 4. **logo 图片渲染与「逐字节恢复」直接冲突（builder check 抓到，用户拍板）**：上游 `component/logo.tsx` 是**半块字符 logo**（`import { logo } from "../logo"`），fork 换成 ImageRenderable 真图片渲染；且上游 home.tsx 的 Slot 默认子内容 `<Logo />` 无 width prop，fork 的 Logo 要 `width={61.8%}`。要让这两个文件逐字节恢复，就得恢复半块 logo、丢掉图片 logo——与「保留图片 logo」直接冲突。**裁定（用户拍板）：`home.tsx` 与 `component/logo.tsx` 豁免为「fork 持有文件」**——不追求逐字节恢复，保留 fork 版（图片 logo + width 接线），在升级清单里标为「fork 持有，升级时保留 fork 版」。其余上游文件仍逐字节恢复。不养半块死代码、不造跨包插槽注册。
@@ -132,11 +133,18 @@ README「升级手册」改成四类 + 裁剪段：
 ## 验收标准
 
 - [ ] 上游文件（除四类豁免外）相对 `593ec8a` **逐字节一致**（`git diff 593ec8a..HEAD -- <上游文件>` 为空）。四类豁免：① 隔离层接线点（指向 host/ 的 import 行）；② opentui 升级适配点；③ **fork 持有文件**（`home.tsx`、`component/logo.tsx`——保留图片 logo，升级清单标「fork 持有」）；④ **裁剪连带**（`index.ts`、`attach.ts`、`config/plugin.ts` 等因裁剪删模块而改 import 的文件，保持裁剪态，清单「整目录裁剪」段记录）。每类豁免都在升级清单里 enumerable。
-- [ ] fork 品牌/宿主逻辑全部在 `host/` 目录内，上游文件内无内联品牌逻辑（grep brand 文案/0.618/TUI_STATUS 在豁免文件外无命中）。
+- [ ] **上游文件内不含 fork 品牌「字面值」，只允许 import/re-export 接线行**（grep brand 文案 / `0.618` / `TUI_STATUS` 在豁免文件外无命中）。品牌常量与宿主逻辑本体全部住在 `host/` 自有文件内。
+
+  **本条的措辞是 2026-12-29 Task 6 修正过的**，原文写作「fork 品牌/宿主逻辑全部在 `host/` 目录内，上游文件内无内联品牌逻辑」——那个更强的说法是**假的**，实现中才发现，此处如实记：
+
+  - **设计时的错误假设**：以为「嵌在上游文件里的 fork 品牌逻辑」只有 `util/presentation.ts` 的 3 行。实际上 `packages/opencode/src/cli/ui.ts` 也带着一个品牌常量（基线第 5 行 `export const BRAND_NAME = "SudoDebugger"`，fork 就地改值为 `ImindDebugger`）。Task 6 发现并把它搬进了 `packages/opencode/src/cli/host/brand.ts`。
+  - **「逐字节一致」不可能对所有上游文件成立**。它只在「fork 改动是**死副本**」时可行：`util/presentation.ts` 的 `sessionEpilogue` 在调用方改指 host 版后零引用，故能恢复逐字节一致（已验证 SHA256 与基线相同）。而**活常量**不行——`cli/ui.ts` 的 `BRAND_NAME` 被同文件的 `logo()` 读取，`logo()` 又在生产路径上（`index.ts:17` → `UI.logo()` → stderr）。把 `cli/ui.ts` 恢复逐字节一致就等于把 `SudoDebugger` 放回生产输出。已实证：还原后 `bun test` 3 pass / 1 fail，`bun src/index.ts --help` 打印 `SudoDebugger v0.1.0`。
+  - **因此本条的可达不变量是**：上游文件里不出现 fork 品牌**字面值**（`SudoDebugger` / `ImindDebugger` 皆不可有），只出现指向 `host/` 的 import 与 re-export 接线。当前两个案例：`packages/tui/src/util/presentation.ts` **逐字节一致**（死副本）；`packages/opencode/src/cli/ui.ts` **带两行接线**（`logo()` 是活的，做不到零 diff）。
+  - **门禁**：`scripts/classify-fork-diff.test.ts` 钉住 `cli/ui.ts` 不含任何品牌字面值且两行接线在位；`util/presentation.ts` 另钉 `upstream-identical`。
 - [ ] **logo 图片显示逻辑保留**：`host/logo.tsx`（或 fork 持有的 `component/logo.tsx`）的 ImageRenderable 真图片渲染 + logo-pixels.ts 像素数据在，`test/component/logo.test.tsx` 绿。
 - [ ] 死代码经可达性分析判定并删除，分析方法可重复（有脚本/测试）。
 - [ ] 升级清单四类重构完成：隔离层 / 接线点 / 升级适配 / fork 持有 + 裁剪连带，分类标注。
-- [ ] `bun test`：tui 216 + opencode 4 + 协议 12 全绿（数量不减）；`tsgo --noEmit` 0 错。
+- [ ] `bun test`：tui 216 + opencode 4 + 协议 12 全绿（数量不减）；`tsgo --noEmit` 0 错。**实测（2026-12-29，Task 6）**：tui **217 pass + 1 skip**（Task 4 加了 1 个测试）、opencode 4、协议 12、`scripts` 23；全部达标，数量只增不减。
 - [ ] 上游公共 API 形状不变（导出面只增不改签名；`./logo` 等公开导出保留）。
 - [ ] commit 无 AI 署名。
 

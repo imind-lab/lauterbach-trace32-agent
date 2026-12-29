@@ -6,6 +6,10 @@
 
 **Architecture:** 在 agent-tui submodule 仓内执行。核心产出是两样：(1) 一个**分类门禁脚本**，把每个源文件相对上游基线 `593ec8a` 的差异自动归类为「上游逐字节 / host 隔离层 / fork 持有 / opentui 适配 / 裁剪连带」五类之一，未分类即红；(2) 按分类把品牌/宿主代码搬进 `host/` 目录、重写升级清单。**关键事实（写计划时核实）**：上游文件里的 fork 改动几乎全是 opentui 0.9.19 适配或裁剪连带，**唯一嵌在上游文件里的品牌逻辑是 `presentation.ts` 的 3 行**——所以本计划的重心是「分类 + 门禁 + 清单」，不是大规模搬代码。
 
+> **更正（2026-12-29，Task 6 期间，controller 裁定）**：上面那句「**唯一**嵌在上游文件里的品牌逻辑是 `presentation.ts` 的 3 行」是**错的**，本计划与 spec 都带着它。Task 6 实测发现 `packages/opencode/src/cli/ui.ts` 也带着一个 fork 就地改值的品牌常量（基线 `export const BRAND_NAME = "SudoDebugger"`，fork 改成 `ImindDebugger`）——写计划时只核了 tui 包，没核 opencode 包。已搬进 `packages/opencode/src/cli/host/brand.ts`，上游文件只剩 import + re-export 两行接线。
+>
+> 由此，本重构真正保证的不变量是：**上游文件内不出现 fork 品牌「字面值」，只允许指向 `host/` 的 import/re-export 接线行**。原措辞「上游文件恢复逐字节一致」只在「fork 改动是**死副本**」时成立（`util/presentation.ts` 的 `sessionEpilogue` 调用方改指后零引用，故能逐字节一致）；被生产代码读取的**活常量**做不到——`cli/ui.ts` 的 `logo()` 活读 `BRAND_NAME`，`index.ts:17` 又调 `UI.logo()` 打到 stderr，恢复逐字节等于让 CLI 重新打印 `SudoDebugger`（已实证：`bun test` 3 pass/1 fail，`--help` 打印 `SudoDebugger`）。下面 Task 1/Task 2 里凡引用「唯一」之处，以此更正为准；历史原文保留不改，因为它是当时真实掌握的信息。
+
 **Tech Stack:** bun 1.4.4；`@opentui/{core,keymap,solid}` 0.9.19；`tsgo --noEmit` typecheck；`bun test`。
 
 **Spec:** docs/superpowers/specs/2026-12-29-agent-tui-host-isolation-design.md（已批准；本计划从它推导，冲突以 spec 为准）
@@ -50,6 +54,7 @@ spec  implied 但各任务测试未必覆盖、最可能咬人的五类（每行
 **背景（实现者必读）**：写计划时已核实当前 fork 改动面（`git diff --numstat 593ec8a..HEAD`，排除纯删除与 logo-pixels.ts）共 25 个文件，分类如下——manifest 初值就按这个填：
 
 - **host（品牌/宿主，搬进 host/ 后归此类）**：`packages/tui/src/util/presentation.ts`（唯一嵌在上游文件里的品牌逻辑，3 行中性化注释+文案）。其余品牌代码已是独立自有文件（brand.ts / logo-pixels.ts / script-name.ts / plugin-host.ts / plugin-spec.ts），它们相对基线是「新增文件」，归 `host`。
+  - **更正（Task 6）**：「唯一」不成立——`packages/opencode/src/cli/ui.ts` 也嵌着 fork 就地改值的 `BRAND_NAME`，已搬进 `packages/opencode/src/cli/host/brand.ts`（归 `host`）；`cli/ui.ts` 本身因 `logo()` 活读该常量而无法逐字节恢复，归 `opentui-adaptation` 类的「上游文件接线行」子档。
 - **fork-held（用户拍板豁免，保留 fork 版）**：`packages/tui/src/routes/home.tsx`、`packages/tui/src/component/logo.tsx`、`packages/tui/src/logo.ts`、`packages/tui/src/logo-pixels.ts`、`packages/tui/logo.png`、`packages/tui/scripts/generate-logo-pixels.py`。
 - **opentui-adaptation（0.9.19 适配，留在上游文件内）**：`packages/tui/src/app.tsx`、`packages/tui/src/context/exit.tsx`、`packages/tui/src/context/theme.tsx`、`packages/tui/src/theme/index.ts`、`packages/tui/src/util/renderer.ts`、`packages/tui/src/util/scroll.ts`、`packages/tui/src/ui/dialog-select.tsx`、`packages/tui/src/feature-plugins/system/diff-viewer.tsx`、`packages/tui/src/feature-plugins/system/diff-viewer-file-tree.tsx`、`packages/tui/src/routes/session/index.tsx`、`packages/tui/src/component/prompt/index.tsx`。
 - **prune-trim（裁剪连带，保持裁剪态）**：`packages/opencode/src/index.ts`、`packages/opencode/src/cli/cmd/attach.ts`、`packages/opencode/src/config/plugin.ts`、`packages/opencode/src/cli/tui/direct.ts`、`packages/opencode/src/cli/ui.ts`。
@@ -131,6 +136,8 @@ git commit -m "test(scripts): fork-vs-upstream classification gate"
 - Produces: `packages/tui/src/host/presentation.ts` 导出 `sessionEpilogueHost(input: { title: string; sessionID?: string }): string`（fork 的中性化版本）；`util/presentation.ts` 恢复上游导出 `sessionEpilogue` 但内部委托 host 版，或上游态 + 调用方改用 host 版（二选一，见 Step 3）。
 
 **背景**：`util/presentation.ts` 的 fork 改动只有 3 行（一段注释 + `trace32-agent -s` 文案替换上游的 `agent -s`）。这是唯一嵌在上游文件里的品牌逻辑。`presentation.test.ts` 现在断言这段文案——retarget 时断言内容不变，只改它 import 的路径。
+
+> **更正（Task 6）**：「这是唯一嵌在上游文件里的品牌逻辑」不成立，`cli/ui.ts` 是第二处（见文首更正块）。本 Task 的结论仍然成立且更有价值：`util/presentation.ts` 的调用方改指 host 版后，上游文件成了**零引用死副本**，所以它能真正逐字节一致——这正是「死副本可零 diff、活常量不行」这条边界的第一次验证。
 
 **host/ 目录的实际形态（与 spec 表格的差异，以此为准）**：spec 的隔离层表格列了 `host/brand.ts`、`host/home-layout.ts`、`host/startup-status.ts` 等，但写计划时核实：brand.ts 已是独立自有文件（无需搬进 host/ 就有隔离效果）；home 布局参数（0.618/间距/StartupStatus）住在 **fork-held 的 home.tsx** 内（用户拍板豁免，不拆出去）。所以**本计划实际新建的 host/ 文件只有 `host/presentation.ts` 一个**；其余品牌代码（brand.ts、logo-pixels.ts、script-name.ts、plugin-host.ts、plugin-spec.ts）保持现有独立文件形态，在 manifest 里归 `host` 类即可。spec 表格里「从哪收编」列的那些，凡是已自有的就不搬——隔离的目标是「品牌逻辑不在上游文件内」，不是「品牌逻辑必须在 host/ 目录内」。若实现中发现某个自有文件仍需归拢，按 spec 表格精神办，但**不强制建 host/ 空目录**。
 
