@@ -46,8 +46,8 @@
 //!    且按 sid 缓存具体 `AgentRuntime`（shutdown 要对它 `close_all` 收 MCP 子进程），
 //!    调用方在 spawn 回合时手里根本没有 runtime 实例 —— 塞不进去。于是接缝自己
 //!    「拿到能跑一轮的东西」：`ensure` 转发 `ensure_runtime` + adk 会话
-//!    get-or-create + 把 sid 绑到那个 runtime 的 HITL handler 上，`run` 从缓存取
-//!    具体 runtime。
+//!    get-or-create + 把 sid 绑到那个 runtime 的 HITL handler 上，并把拿到的
+//!    `Arc` 存进接缝自己；`run` 复用存下的那个，不再查缓存。
 //!
 //!    副作用是「装配失败」与「会话建立失败」两条分支变成假件可触达的（否则只能
 //!    靠 e2e），这正是要买的可测性。
@@ -105,9 +105,9 @@ pub trait TurnRuntime: Send + Sync {
     async fn run(&self, sid: &str, text: &str) -> crate::adk::Result<TurnStream>;
     /// 把本轮 sid 交给实现。
     ///
-    /// 真实现（[`AgentRuntimeSeam`]）在这里只是**记下** sid —— `run` 拿它去
-    /// `Core.agents` 缓存里取本轮那个 runtime。把 sid 绑到 HITL handler 上发生在
-    /// `ensure` 里，因为只有那里拿得到 runtime 实例（详见
+    /// 真实现（[`AgentRuntimeSeam`]）在这里是 no-op —— `run` 直接用 `ensure`
+    /// 存下的那个 runtime，不需要再拿 sid 找任何东西。把 sid 绑到 HITL handler
+    /// 上发生在 `ensure` 里，因为只有那里拿得到 runtime 实例（详见
     /// [`AgentRuntimeSeam::ensure`] 的注释）。
     fn set_session(&self, sid: &str);
 }
@@ -208,7 +208,7 @@ async fn startup_failed(
 /// 的那部分。
 ///
 /// 测试传 [`crate::agent::testing::FakeRuntime`]；生产路径走 [`AgentRuntimeSeam`]
-/// （它在 `ensure` 时才装配、在 `run` 时从 `Core.agents` 缓存取具体 runtime，
+/// （它在 `ensure` 时才装配、把拿到的 `Arc` 存下来，`run` 直接复用存下的那个，
 /// 保持懒装配 + 按 sid 缓存 + 模型切换重建）。
 pub async fn run_turn(rt: Arc<dyn TurnRuntime>, core: Arc<Core>, sid: String, text: String) {
     let token = core.running_token(&sid);

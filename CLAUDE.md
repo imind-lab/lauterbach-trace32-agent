@@ -123,7 +123,7 @@ src/
   mcp/                 # mcpServers.json / config.json mcp 回退解析、connector、工具分类
   safety/              # profile、ToolPolicy、regions、approval、audit
   config/              # CLI 参数 + env + 配置文件解析与优先级
-  config_json.rs       # ~/.trace32-agent/config.json 读写/模型解析/MCP 转换（原子写盘）
+  config_json/         # 同上；write.rs 原子写盘、parse.rs 解析
 agent-tui/       # agent-tui 前端库（git submodule @ tag v0.1.3，bun workspace member）——尽量不改
   packages/tui/src/    # 界面源码：routes / feature-plugins/sidebar / ui(dialog*) / config/keybind.ts / theme
   packages/opencode/src/cli/tui/direct.ts  # 直连运输层（仅适配 spawn 那一行）
@@ -166,7 +166,7 @@ agent-tui/       # agent-tui 前端库（git submodule @ tag v0.1.3，bun worksp
 统一用户配置文件是 `~/.trace32-agent/config.json`（opencode 风格，完整示例 `config.example.json`，规格 `docs/specs/2026-12-27-config-json-unification.md`）。后端读写同一份文件：
 
 - **读**：容忍 BOM；缺失/损坏/非对象按空对象。模型/provider 段为顶层 `model`（`"<pid>/<mid>"`，`#variant` 剥离；裸模型名 + 唯一 provider 段自动选中）、可选 `providerName`、`provider.<pid>.{name,options.{baseURL,apiKey},models.<mid>}`（模型条目带 `name` 及模型级默认键 `temperature=0.6, topP=0.95, topK=null, reasoning=true, reasoningEffort="medium"`）。只采用选中 provider 的 options；旧扁平键仍兼容。
-- **写**：`src/config_json.rs` 提供 `save_provider_api_key` / `save_provider_models`（键级合并 + 补模型默认五键）/ `remove_provider_api_key` / `set_default_model` / `ensure_model_level_defaults`（直连后端启动时补齐既有模型条目，幂等）；写 `config.json.tmp` 后原子 rename、2 空格缩进保留中文与未知键。TUI 的 `PUT /auth/{pid}`、`PUT /provider/{pid}/models/{mid}`、自动发现 `{baseURL}/models`、会话模型切换（`POST /session/{sid}/model` 与 prompt body.model）落盘后 `Core.reload_settings()`；每回合按会话模型从 config.json 构建有效模型，runtime 按 `(model, baseURL, apiKey)` 缓存键重建。
+- **写**：`src/config_json/write.rs` 提供 `save_provider_api_key` / `save_provider_models`（键级合并 + 补模型默认五键）/ `remove_provider_api_key` / `set_default_model` / `ensure_model_level_defaults`（直连后端启动时补齐既有模型条目，幂等）；写 `config.json.tmp` 后原子 rename、2 空格缩进保留中文与未知键。TUI 的 `PUT /auth/{pid}`、`PUT /provider/{pid}/models/{mid}`、自动发现 `{baseURL}/models`、会话模型切换（`POST /session/{sid}/model` 与 prompt body.model）落盘后 `Core.reload_settings()`；每回合按会话模型从 config.json 构建有效模型，runtime 按 `(model, baseURL, apiKey)` 缓存键重建。
 - **MCP**：回退链与 `config.json` 的 `mcp` 段（`type: "local"` / `"remote"`）见「MCP 集成契约」。
 - **解析优先级**（高 → 低）：真实环境变量 > `TRACE32_ENV_FILE` > `./.env` > `~/.trace32-agent/config.json` > `~/.trace32-agent/.env`。CLI 参数覆盖以上全部（连接类参数优先于环境变量）。`mcpServers.json` 存在时优先于 `config.json` 的 `mcp` 段（详见回退链）。
 
