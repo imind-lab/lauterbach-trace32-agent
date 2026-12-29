@@ -20,6 +20,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use super::providers;
+use super::write;
 use super::{Events, RuntimeCache, SessionStore, SettingsView};
 use crate::direct::shape;
 use crate::direct::shape::{MODEL_ID, PROVIDER_ID};
@@ -208,7 +209,7 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
     }
     let model_override = normalize_model(body.get("model"));
     if let Some(model) = &model_override {
-        crate::direct::rest::persist_default_if_unconfigured(core, model);
+        write::persist_default_if_unconfigured(core, model);
         let updated_info = core.session_ensure_and_update(
             sid,
             || {
@@ -320,7 +321,7 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
 pub fn session_switch_model(core: &Core, sid: &str, body: &Value) -> (u16, Value) {
     let model = normalize_model(body.get("model"))
         .unwrap_or_else(|| json!({ "providerID": PROVIDER_ID, "modelID": MODEL_ID }));
-    crate::direct::rest::persist_default_if_unconfigured(core, &model);
+    write::persist_default_if_unconfigured(core, &model);
     let existing = core.session_update(sid, |sess| {
         sess["model"] = model.clone();
         sess["time"]["updated"] = json!(now_ms());

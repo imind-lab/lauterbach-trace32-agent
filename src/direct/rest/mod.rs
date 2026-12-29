@@ -12,11 +12,14 @@
 //! caused them. std Mutexes guard the tables with short critical sections —
 //! never held across an await.
 //!
+//! Backend Modularization Task 2: `Core` 的定义与五个能力视图搬到了 `state`
+//! （字段全部私有，跨模块访问必须走视图 trait）。
 //!
 //! Backend Modularization Task 4: 本文件只剩模块声明与 re-export。路由元数据与
-//! 分派在 `router`，provider/auth/model 端点在 `providers`，`Core` 在 `state`，
-//! 共享测试夹具在 `testkit`。**公开路径不变** —— `crate::direct::rest::Core`、
-//! `crate::direct::rest::handle_rest` 等调用点一行都没改。
+//! 分派在 `router`，config.json 写入路径在 `write`，provider/auth/model 读侧在
+//! `providers`，`Core` 在 `state`，共享测试夹具在 `testkit`。**公开路径不变** ——
+//! `crate::direct::rest::Core`、`crate::direct::rest::handle_rest` 等调用点一行
+//! 都没改。
 
 pub mod misc;
 pub mod permission;

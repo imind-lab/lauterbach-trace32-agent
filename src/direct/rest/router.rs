@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::{Core, misc, permission, providers, sessions};
+use super::{Core, misc, permission, providers, sessions, write};
 
 /// 一条路由的响应契约。`MustBeValidV1` 是 CLAUDE.md「REST 形状红线」：TUI
 /// bootstrap 用 `throwOnError` 调这些端点，任一非 2xx 直接致命退出，所以它们
@@ -291,10 +291,10 @@ pub async fn handle_rest(
         ("GET", ["agent"]) => providers::agent_list(core),
         ("GET", ["config"]) => misc::config_root(core),
         ("GET", ["mcp"]) => misc::mcp_list(),
-        ("PUT", ["auth", pid]) => crate::direct::rest::auth_set(core, pid, body).await,
-        ("DELETE", ["auth", pid]) => crate::direct::rest::auth_remove(core, pid),
+        ("PUT", ["auth", pid]) => write::auth_set(core, pid, body).await,
+        ("DELETE", ["auth", pid]) => write::auth_remove(core, pid),
         ("PUT", ["provider", pid, "models", mid]) => {
-            crate::direct::rest::provider_model_add(core, pid, mid, body)
+            write::provider_model_add(core, pid, mid, body)
         }
         ("GET", ["session"]) => sessions::session_list(core),
         ("POST", ["session"]) => sessions::session_create(core, body),
