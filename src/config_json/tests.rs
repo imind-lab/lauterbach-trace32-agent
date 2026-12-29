@@ -26,6 +26,11 @@ fn tmp_home(name: &str) -> PathBuf {
     dir
 }
 
+/// 与 `tests_f10.rs` 共用的临时 HOME（拆文件后跨模块复用，夹具本身不变）。
+pub(super) fn tmp_home_shared(name: &str) -> PathBuf {
+    tmp_home(name)
+}
+
 /// `config_json::Error` 在模块级可见，与 `safety::Error` / `config::Error` /
 /// `mcp::Error` / `agent::Error` 同形（review finding 2）。这条是编译期断言：
 /// 路径写错就编不过，所以不需要运行时断言。

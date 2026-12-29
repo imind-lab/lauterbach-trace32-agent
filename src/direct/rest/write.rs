@@ -284,6 +284,23 @@ fn store_discovered_models(core: &Core, pid: &str, base: &str, ids: &[String]) {
     }
 }
 
+/// `PUT /auth/{pid}` 的模型发现：应答前最多等 1.5 s，但 `{baseURL}/models`
+/// 的请求超时是 4 s —— 这个**不对齐**是 F10 点名的竞态窗口。
+///
+/// 慢端点下应答在 1.5 s 就发出去了，detached 任务还能再活 2.5 s 才写盘；那
+/// 2.5 s 里 TUI 可能已经发起第二个 `PUT`（`dialog-provider.tsx`：`auth.set` →
+/// `instance.dispose()` → `sync.bootstrap()`）。改前第二个写者的改动会被迟到
+/// 的那份**旧快照整段回退**。
+///
+/// **裁决（2026-12-29，F10）**：不取消、不延长等待，而是让迟到的写**非破坏性**：
+/// - 写盘本身已在 `config_json` 的进程内互斥下串行，且每次写都重读最新文件
+///   （load-modify-write 全程持锁）—— 迟到的写看到的就是最新内容，不再回退别人。
+/// - `save_provider_models` 是**键级合并**（不是整体替换 `models` 段），所以
+///   两次发现即使重叠，也只是把同一批模型 id 再合并一遍。
+/// - 1.5 s 这条上限**保持不变**：它是「不可达端点不卡 connect」的产品决策，
+///   加长会把 `/connect` 的响应时间绑到端点的超时上。
+///
+/// 也就是说：窗口还在（这是刻意的），但窗口里的写不再是破坏性的。
 async fn discover_before_reply(core: std::sync::Arc<Core>, pid: String, base: String, key: String) {
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let task_core = core.clone();
