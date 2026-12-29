@@ -2,6 +2,9 @@
 //!
 //! Tool table mirrors the lauterbach-trace32-mcp error/tool shapes:
 //! - `get_state` → `{"state": 0}` (stopped)
+//! - `get_slow_state` — param `ms`; sleeps, then `{"state": 0}`. `get_` 前缀
+//!   分类为 Read（全档位放行），所以它给 e2e 提供一个「可放行、可拖慢、
+//!   完成后必然触发续跑模型请求」的窗口（`tests/e2e_m3.rs` 场景 4b）。
 //! - `read_memory` — param `address`; without `D:`/`P:` prefix → error shape
 //!   `{"error","message","suggestion"}` (single text block, isError); valid → `{"data","length"}`
 //! - `write_memory_typed` → fixed `{"ok": true}`
@@ -72,6 +75,11 @@ impl ServerHandler for StubMcpServer {
                 serde_json::json!({}),
             ),
             tool(
+                "get_slow_state",
+                "Get the target state after sleeping `ms` milliseconds",
+                serde_json::json!({"ms": {"type": "number"}}),
+            ),
+            tool(
                 "read_memory",
                 "Read memory at an address; address needs D:/P: prefix",
                 serde_json::json!({
@@ -108,6 +116,14 @@ impl ServerHandler for StubMcpServer {
         let args = request.arguments.as_ref();
         let result = match request.name.as_ref() {
             "get_state" => success_result(serde_json::json!({"state": 0})),
+            "get_slow_state" => {
+                let ms = args
+                    .and_then(|m| m.get("ms"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                success_result(serde_json::json!({"state": 0}))
+            }
             "read_memory" => {
                 let Some(address) = args.and_then(|m| m.get("address")).and_then(|a| a.as_str())
                 else {

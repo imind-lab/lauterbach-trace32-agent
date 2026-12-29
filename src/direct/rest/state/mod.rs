@@ -65,6 +65,13 @@ pub struct Core {
     turn_perm: Mutex<BTreeMap<String, BTreeSet<String>>>,
     /// Lazily assembled agent runtimes, cached per session (Task 10).
     agents: Mutex<BTreeMap<String, Arc<crate::agent::AgentRuntime>>>,
+    /// Per-session **root** cancellation tokens (F2). adk snapshots
+    /// `RunnerConfig::cancellation_token` at build time, so handing it a
+    /// per-turn token means a cached runtime keeps turn 1's token forever and
+    /// every later turn's cancel is a no-op adk never sees. The root lives as
+    /// long as the session and is never cancelled itself; adk derives a child
+    /// per run and `Runner::interrupt` cancels that child.
+    agent_roots: Mutex<BTreeMap<String, CancellationToken>>,
     /// In-flight turns: sid → cancellation token (Task 10).
     running: Mutex<BTreeMap<String, CancellationToken>>,
 }
@@ -81,6 +88,7 @@ impl Core {
             messages: Mutex::new(BTreeMap::new()),
             parts: Mutex::new(BTreeMap::new()),
             agents: Mutex::new(BTreeMap::new()),
+            agent_roots: Mutex::new(BTreeMap::new()),
             running: Mutex::new(BTreeMap::new()),
             tx,
         }

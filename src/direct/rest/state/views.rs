@@ -182,6 +182,16 @@ pub trait RuntimeCache: Send + Sync {
     fn agent_take(&self, sid: &str, desired_key: &str) -> AgentSlot;
     /// 存回一个新建的 runtime。
     fn agent_insert(&self, sid: &str, rt: Arc<crate::agent::AgentRuntime>);
+    /// 该会话 runtime 的**根**取消令牌：第一次要就建，之后每次返回同一个。
+    ///
+    /// adk 在 `Runner::build` 时把 `RunnerConfig::cancellation_token` 快照下来，
+    /// 而 runtime 缓存的命中分支在 `assemble` 之前就返回 —— 所以缓存命中的回合
+    /// 拿到的是**建 runtime 那一轮**的令牌。把在飞回合的令牌直接交给 adk，第二
+    /// 轮起取消的就是一个没人能触发的陈旧令牌（Esc 之后 adk 继续跑 MCP 调用）。
+    /// 根令牌按会话存活、从不被取消，adk 每次 run 派生它的 child，
+    /// `Runner::interrupt` 取消那个 child —— 取消因此对每一轮都有效，而 runtime
+    /// 不必重建（重建 = 每轮重开 MCP 连接，正是缓存要避开的）。
+    fn agent_root_token(&self, sid: &str) -> CancellationToken;
     /// 登记在飞回合的取消令牌。
     fn running_insert(&self, sid: &str, token: CancellationToken);
     /// 该 sid 在飞回合的令牌副本（**不摘除**条目：摘除是回合收尾自己做的）。

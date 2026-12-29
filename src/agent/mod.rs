@@ -98,12 +98,15 @@ impl AgentRuntime {
 /// Wire an OpenAI-compatible model, policy, HITL handler and toolsets into a
 /// runner. Returns a human-readable reason on failure.
 ///
-/// `cancel` is the in-flight turn's cancellation token. adk reads it at build
-/// time (`Runner::start` snapshots `RunConfig::cancellation_token`), so a
-/// runtime built without one gets a token nobody can ever fire: cancelling the
-/// turn would drop our future while adk ran the tool call to completion — a
-/// hardware write the user believed they had stopped. Pass the turn's token so
-/// adk honours the cancel mid-stream.
+/// `cancel` is the runtime's **root** cancellation token (one per session,
+/// never itself cancelled — see `RuntimeCache::agent_root_token`). adk reads
+/// it at build time (`Runner::build` snapshots `RunnerConfig::cancellation_token`),
+/// so it must outlive any single turn: a runtime built without one gets a
+/// token nobody can ever fire, and a runtime built with a *turn* token keeps
+/// that token forever (the cache-hit path never re-reads it) — every later
+/// turn's cancel would be a no-op adk never sees. adk derives a per-run child
+/// from this root and `Runner::interrupt` cancels that child, so the cancel
+/// works for every turn without rebuilding the runtime.
 pub fn assemble(
     settings: &Config,
     toolsets: Vec<McpToolset<AdkClientHandler>>,
@@ -131,10 +134,10 @@ pub fn assemble(
         .agent(Arc::new(agent))
         .session_service(Arc::new(InMemorySessionService::new()))
         .tool_policy(policy.clone())
-        // Hand the turn's token to adk: it snapshots this at build time, so a
-        // runtime built without one gets a token nobody can ever fire, and a
-        // cancel would drop our future while adk ran the tool call to
-        // completion (a hardware write the user believed they had stopped).
+        // Hand adk the runtime's root token (see the doc comment above):
+        // adk snapshots this at build time and derives a per-run child, so
+        // `Runner::interrupt` can stop any turn — including turns served by
+        // a cached runtime — without rebuilding.
         .cancellation_token(cancel)
         .run_config(crate::adk::RunConfig {
             tool_confirmation_handler: Some(hitl.clone()),

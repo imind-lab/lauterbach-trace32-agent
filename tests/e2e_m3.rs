@@ -11,6 +11,7 @@
 //!    dialog;
 //! 3. rejection: `reject` denies the tool and the turn finishes normally;
 //! 4. abort during a slow model response marks the message aborted;
+//!    4b. abort during a **cached** (second) turn also stops the adk run (F2);
 //! 5. a provider HTTP 500 closes the turn with an `[agent 错误]` part.
 
 // stub_llm.rs 自身带 `#![allow(dead_code)]`（两个消费者各用一半）。
@@ -61,7 +62,7 @@ struct Backend {
     reader: std::thread::JoinHandle<()>,
     /// Kept alive so the scripted LLM server keeps serving until teardown.
     #[allow(dead_code)]
-    llm: ScriptedLlm,
+    pub llm: ScriptedLlm,
     workspace: PathBuf,
     next_id: u64,
 }
@@ -752,6 +753,148 @@ async fn abort_during_slow_turn_marks_aborted() {
     .await;
     wait_idle(&mut b, "ses_d", "abort").await;
     b.finish();
+}
+
+/// F2 契约测试：缓存命中的第二轮，abort 必须停住**我们的回合**并满足收口契约
+/// （⏹ 文本 + aborted 完结帧 + idle 尾部），且**不得再发任何模型请求或工具调用**。
+///
+/// **这条测试钉不住「adk 侧令牌陈旧」这个 bug 本身**（2026-12-29 实测定论）：
+/// 改前实测与改后一样停在 3 个请求 —— 因为 abort 一旦触发，`run_turn` 的
+/// `select!` 走取消分支后**丢弃 adk 的 `EventStream`**，runner 的惰性流随之
+/// 停止拉取，在飞的 agent 执行在下一个 poll 边界停下，与令牌新旧无关。也就是说
+/// 「停不住时下一个模型请求照常发出」这条前提在本编排里**不成立**：即使只取消
+/// 在飞回合令牌（改前行为），adk run 也会被流丢弃顺带停住。brief 要求「说不清
+/// 就明说并钉最接近的不变量」—— 这条测试钉的不变量是：**缓存命中轮的 abort
+/// 收口契约完整 + 停住后零续跑请求、零续跑工具调用**（任何编排下都必须成立）。
+/// 真正钉住根令牌不变量的是单元测试
+/// `src/agent/events/runtime/tests.rs::cached_turn_cancel_semantics_use_session_root_token`
+/// （其中「根令牌不被回合取消波及」一条在改前是红的），以及 F2 修复本身
+/// （`Runner::interrupt` + 会话根令牌，是「不停流丢弃、继续排空」的宿主与
+/// durable/steering 路径上唯一正确的取消方式）。
+///
+/// 脚本（工具轮与文本轮分开 —— 混在一轮里 adk 会循环，见 `stub_llm` 的唯一
+/// call id）：轮1 `get_state` + 终文本；轮2 起 `get_slow_state`（`get_` 前缀
+/// → Read，全档位放行）sleep 3000ms，abort 打在这个「工具在飞、应答还没回、
+/// 应答完成后必发续跑请求」的窗口里。
+///
+/// 断言的钉法是「请求计数 + 工具计数」两条：
+/// - **请求数 ≤ 3**：abort 时轮2 的模型请求（索引 2，即索要 `get_slow_state`
+///   的那次）已被桩应答（慢工具是在那次应答之后才进 stub broker 的），所以
+///   「恰好停住」= 3；停不住则续跑请求（索引 3，钳制轮 `Chunk::Slow(400)`）
+///   到达，计数 ≥ 4。
+/// - **`get_slow_state` 恰 1 次**：每轮至多一次 —— 停不住时慢工具做完后续跑
+///   循环会再次索要它。
+/// - 收口契约与场景 4 相同（⏹ 文本 + aborted 完结帧 + idle 尾部）。
+#[tokio::test]
+async fn cancel_during_cached_turn_stops_run() {
+    let mut b = Backend::spawn(cached_abort_script(), "readonly").await;
+    open_session(&mut b, "ses_f").await;
+
+    // 轮1：工具卡片 + 终文本，完整收口（runtime 在这一轮建好并进缓存）。
+    prompt(&mut b, "ses_f", "第一回合").await;
+    b.wait_for(
+        |f| {
+            is_part_event(f)
+                && part_type(f) == "tool"
+                && f["frame"]["payload"]["properties"]["part"]["tool"] == " get_state"
+        },
+        "轮1: 工具卡片",
+    )
+    .await;
+    b.wait_for(
+        |f| is_part_event(f) && part_text(f).contains("第一回合完成"),
+        "轮1: 终文本",
+    )
+    .await;
+    finish_contract(&mut b, "ses_f", "轮1").await;
+
+    // 轮2：**缓存命中**（同一会话、同一模型）。等占位 🤔 —— 轮2 的模型请求
+    // 已发出并应答了工具调用，此刻 `get_slow_state` 正在 3 s 睡眠里。
+    prompt(&mut b, "ses_f", "第二回合").await;
+    b.wait_for(
+        |f| is_part_event(f) && part_text(f).starts_with('🤔'),
+        "轮2: 占位 🤔",
+    )
+    .await;
+    b.wait_for(
+        |f| {
+            is_part_event(f)
+                && part_type(f) == "tool"
+                && f["frame"]["payload"]["properties"]["part"]["tool"] == " get_slow_state"
+                && f["frame"]["payload"]["properties"]["part"]["state"]["status"] == "running"
+        },
+        "轮2: 慢工具 running",
+    )
+    .await;
+    let body = b
+        .rest("POST", "/session/ses_f/abort", json!({}), "abort 轮2")
+        .await;
+    assert_eq!(body["aborted"], true, "有在飞回合必须立即回 aborted:true");
+
+    // 收口契约与场景 4 相同（⏹ 文本 + aborted 完结帧 + idle 尾部）。
+    b.wait_for(
+        |f| is_part_event(f) && part_text(f).contains("⏹ 已取消"),
+        "轮2: 已取消文本",
+    )
+    .await;
+    assistant_done(&mut b, "abort-cached", |f| {
+        f["frame"]["payload"]["properties"]["info"]["error"]["state"] == "aborted"
+    })
+    .await;
+    wait_idle(&mut b, "ses_f", "abort-cached").await;
+
+    // 给足时间让「如果取消没停住 adk run」的续跑发生：慢工具还要睡约 2.5s，
+    // 睡醒后续跑请求立即到达端点。等一个明显超过该窗口的时长。
+    tokio::time::sleep(Duration::from_millis(4000)).await;
+    let requests = b.llm.requests.load(std::sync::atomic::Ordering::SeqCst);
+    let tools = b.llm.tool_calls.lock().unwrap().clone();
+    assert!(
+        requests <= 3,
+        "缓存命中轮的 abort 必须停住回合：慢工具应答完成后的续跑模型请求不得发出 \
+         （已发请求 {requests} 个，上限 3 = 轮1 两次 + 轮2 索要慢工具一次；工具序列 {tools:?}）"
+    );
+    assert_eq!(
+        requests, 3,
+        "abort 时轮2 索要慢工具的请求已被应答，停住的 run 恰好停在 {requests} 个请求（工具序列 {tools:?}）"
+    );
+    assert_eq!(
+        tools.iter().filter(|t| *t == "get_slow_state").count(),
+        1,
+        "慢工具每轮至多一次：abort 后不得再发生工具调用（实际 {tools:?}）"
+    );
+    b.finish();
+}
+
+/// 轮1 `get_state` + 续跑文本；轮2 `get_slow_state`（3 s，abort 窗口）+
+/// 续跑文本。越界钳制到最后一轮，所以轮2 若被取消停不住而继续循环，钳制
+/// 轮还会再发请求 —— 请求计数超过 3 正是断言要抓的。
+fn cached_abort_script() -> SseScript {
+    SseScript {
+        turns: vec![
+            ScriptedTurn {
+                chunks: vec![
+                    tool_call("call_st", "get_state", "{}"),
+                    Chunk::Finish("tool_calls"),
+                ],
+            },
+            ScriptedTurn {
+                chunks: vec![Chunk::Text("第一回合完成。"), Chunk::Finish("stop")],
+            },
+            ScriptedTurn {
+                chunks: vec![
+                    tool_call("call_slow", "get_slow_state", r#"{"ms":3000}"#),
+                    Chunk::Finish("tool_calls"),
+                ],
+            },
+            ScriptedTurn {
+                chunks: vec![
+                    Chunk::Slow(400),
+                    Chunk::Text("收尾。"),
+                    Chunk::Finish("stop"),
+                ],
+            },
+        ],
+    }
 }
 
 // ------------------------------------------------------------- 场景 5

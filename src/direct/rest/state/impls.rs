@@ -251,6 +251,11 @@ impl RuntimeCache for Core {
         self.agents.lock().unwrap().insert(sid.to_string(), rt);
     }
 
+    fn agent_root_token(&self, sid: &str) -> CancellationToken {
+        let mut roots = self.agent_roots.lock().unwrap();
+        roots.entry(sid.to_string()).or_default().clone()
+    }
+
     fn running_insert(&self, sid: &str, token: CancellationToken) {
         self.running.lock().unwrap().insert(sid.to_string(), token);
     }

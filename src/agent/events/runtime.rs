@@ -138,9 +138,15 @@ pub async fn ensure_runtime(
         toolsets,
         policy,
         hitl,
-        // The turn's own token: adk snapshots it at build time, so without this
-        // a cancel would only drop our future while the tool call ran on.
-        core.running_token(sid).unwrap_or_default(),
+        // **会话根令牌，不是在飞回合的令牌**（F2）。adk 在 `Runner::build` 时把
+        // `RunnerConfig::cancellation_token` 快照下来，而上面
+        // `AgentSlot::Hit` 分支在 `assemble` 之前就返回了 —— 把回合令牌交给
+        // adk，缓存命中的那一轮拿到的就是**建 runtime 那一轮**的令牌：`model_key`
+        // 不含回合成分，所以第二轮起取消的是一个 adk 再也看不到的陈旧令牌，
+        // Esc 之后 MCP 调用照跑到底。根令牌按会话存活、自身从不取消，adk 每次
+        // run 派生 child，`Runner::interrupt` 取消那个 child —— 取消对每一轮都
+        // 有效，而 runtime 不必重建（重建 = 每轮重开 MCP 连接，正是缓存要避开的）。
+        core.agent_root_token(sid),
     )
     .map_err(|e| format!("agent 装配失败：{e}"))?;
     eprintln!("[direct] 会话模型 → {}", effective.label);

@@ -29,8 +29,8 @@ use axum::http::{HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use serde_json::json;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 const SSE_FIXED: &str = concat!(
     "data: ",
@@ -130,6 +130,17 @@ impl SseScript {
 pub struct ScriptedLlm {
     pub addr: std::net::SocketAddr,
     pub handle: tokio::task::JoinHandle<()>,
+    /// Requests served so far (atomic; read by tests to pin "the run was
+    /// stopped before the next model request went out").
+    pub requests: Arc<AtomicUsize>,
+    /// Tool names the model requested, in request order (mutex; read by
+    /// tests to pin "the tool call never ran / ran exactly N times").
+    pub tool_calls: Arc<Mutex<Vec<String>>>,
+    /// How many times a state tool (`get_state` / `get_slow_state`) was
+    /// asked for. Call ids must be unique per request: adk pairs tool
+    /// results by id, and a repeated id is taken as the same call still
+    /// awaiting its result (which loops the agent until the iteration cap).
+    pub state_calls: Arc<AtomicUsize>,
 }
 
 impl Drop for ScriptedLlm {
@@ -143,6 +154,11 @@ impl Drop for ScriptedLlm {
 struct Stub {
     script: SseScript,
     next: Arc<AtomicUsize>,
+    /// Tool names the model requested, in request order — e2e tests use it
+    /// to pin "the tool call ran / never ran" independent of frame timing.
+    tool_calls: Arc<Mutex<Vec<String>>>,
+    /// Per-request state-tool call counter (unique ids; see `ScriptedLlm`).
+    state_calls: Arc<AtomicUsize>,
 }
 
 /// Start a scripted OpenAI-compatible SSE stub on an ephemeral port. Point
@@ -153,9 +169,14 @@ pub async fn spawn_scripted_llm(script: SseScript) -> ScriptedLlm {
         .await
         .expect("bind ephemeral port");
     let addr = listener.local_addr().expect("local addr");
+    let next = Arc::new(AtomicUsize::new(0));
+    let tool_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let state_calls = Arc::new(AtomicUsize::new(0));
     let stub = Stub {
         script,
-        next: Arc::new(AtomicUsize::new(0)),
+        next: next.clone(),
+        tool_calls: tool_calls.clone(),
+        state_calls: state_calls.clone(),
     };
     let app = Router::new()
         .route("/v1/chat/completions", post(handle_scripted))
@@ -171,7 +192,13 @@ pub async fn spawn_scripted_llm(script: SseScript) -> ScriptedLlm {
             .await
             .unwrap_or_else(|e| panic!("serve scripted llm: {e}"));
     });
-    ScriptedLlm { addr, handle }
+    ScriptedLlm {
+        addr,
+        handle,
+        requests: next,
+        tool_calls,
+        state_calls,
+    }
 }
 
 async fn handle_scripted(State(stub): State<Stub>) -> Response {
@@ -206,18 +233,33 @@ async fn handle_scripted(State(stub): State<Stub>) -> Response {
                 id,
                 name,
                 arguments,
-            } => json!({
-                "choices": [{
-                    "delta": {
-                        "tool_calls": [{
-                            "index": 0,
-                            "id": id,
-                            "type": "function",
-                            "function": { "name": name, "arguments": arguments },
-                        }]
-                    }
-                }]
-            }),
+            } => {
+                stub.tool_calls.lock().unwrap().push(name.clone());
+                // The state tools (`get_state` / `get_slow_state`) get a
+                // unique id per request: adk pairs tool results by id, so a
+                // constant id replayed across requests (the clamped "last
+                // turn" behaviour) is taken as the same call still awaiting
+                // its result, and the agent loops until the iteration cap.
+                // Other tools keep their scripted id — scenario scripts give
+                // them unique ids themselves.
+                let id = if name == "get_state" || name == "get_slow_state" {
+                    format!("{}_{}", id, stub.state_calls.fetch_add(1, Ordering::SeqCst))
+                } else {
+                    id.clone()
+                };
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": id,
+                                "type": "function",
+                                "function": { "name": name, "arguments": arguments },
+                            }]
+                        }
+                    }]
+                })
+            }
             Chunk::Finish(reason) => {
                 json!({ "choices": [{ "delta": {}, "finish_reason": reason }] })
             }

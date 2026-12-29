@@ -384,8 +384,20 @@ pub async fn session_switch_model(core: &Core, sid: &str, body: &Value) -> (u16,
 /// semantics; the TUI sends this on Esc / leaving the session). The turn
 /// finishes with its own aborted-message contract; no turn → idempotent
 /// `aborted:false`.
+///
+/// 取消要同时打在**两层**（F2）：
+/// 1. `running_cancel` —— 我们在飞回合的令牌。`run_turn` 的 `select!` 靠它
+///    立刻收口（⏹ 文本 + aborted 完结帧）。
+/// 2. `Runner::interrupt` —— adk 侧那一轮派生的 child 令牌。只取消第 1 层时
+///    `run_turn` 立刻收口，但 adk 的 run 继续跑：在飞工具做完后**下一个模型
+///    请求照常发出**，写硬件的操作就这样在「已取消」之后执行。`interrupt` 按
+///    session_id 过滤在飞 run 并取消它的 child（同步、无在飞 run 时返回
+///    false），正是缺的那一半。
 pub fn session_abort(core: &Core, sid: &str) -> (u16, Value) {
     let cancelled = core.running_cancel(sid).is_some();
+    for rt in core.agent_all() {
+        rt.runner.interrupt(sid);
+    }
     (200, json!({ "ok": true, "aborted": cancelled }))
 }
 
