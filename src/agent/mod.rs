@@ -7,7 +7,6 @@
 
 pub mod events;
 pub mod prompt;
-pub mod turn;
 
 #[cfg(test)]
 pub mod testing;

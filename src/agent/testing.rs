@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 
 use crate::adk::{Content, Event, EventStream, LlmResponse, Part};
-use crate::agent::turn::{TurnRuntime, TurnStream};
+use crate::agent::events::{TurnRuntime, TurnStream};
 
 use crate::adk::async_trait;
 

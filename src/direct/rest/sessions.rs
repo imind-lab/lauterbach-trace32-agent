@@ -305,8 +305,8 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
     // 装配（`ensure_runtime` + adk 会话 get-or-create）与跑一轮都推迟到 `run_turn`
     // 内部，按 sid 缓存的仍是具体 `AgentRuntime`（shutdown 要对它 `close_all`），
     // 所以这里传的是一个薄壳而不是 runtime 实例 —— 懒装配语义不变。
-    let rt = Arc::new(crate::agent::turn::AgentRuntimeSeam::new(core.clone()));
-    tokio::spawn(crate::agent::turn::run_turn(
+    let rt = Arc::new(crate::agent::events::AgentRuntimeSeam::new(core.clone()));
+    tokio::spawn(crate::agent::events::run_turn(
         rt,
         core.clone(),
         sid.to_string(),
