@@ -36,21 +36,44 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Normalize a `body.model` value into `{providerID, modelID}` (or None).
-fn normalize_model(v: Option<&Value>) -> Option<Value> {
-    let obj = v?.as_object()?;
-    let pid = obj
-        .get("providerID")
-        .and_then(|x| x.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(PROVIDER_ID);
-    let mid = obj
-        .get("modelID")
-        .and_then(|x| x.as_str())
-        .or_else(|| obj.get("id").and_then(|x| x.as_str()))
-        .filter(|s| !s.is_empty())
-        .unwrap_or(MODEL_ID);
-    Some(json!({ "providerID": pid, "modelID": mid }))
+/// Normalize a `body.model` value into `{providerID, modelID}`.
+///
+/// - `None` / non-object / empty object → `None` (callers keep their default
+///   pair; `session_create`/`session_switch_model` fall back, `session_prompt`
+///   skips model handling entirely).
+/// - A field **present with the wrong JSON type** (e.g. `"modelID": 123`) is
+///   **malformed** → `Err`: F13. Coercing it with `.unwrap_or(...)` used to
+///   substitute the *virtual* `MODEL_ID` ("trace32") into a real provider —
+///   `{"providerID":"p","modelID":123}` became `p/trace32`, got persisted as
+///   the global default, and then resolved to a model name that does not exist
+///   in provider `p`. A type error must surface as an error response, not as
+///   a different valid-looking model.
+/// - A field **absent** (or null) still falls back to the virtual default
+///   pair — that is the documented `{}`-shape behavior, not a type error.
+fn normalize_model(v: Option<&Value>) -> Result<Option<Value>, ()> {
+    let Some(obj) = v.and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    if obj.is_empty() {
+        return Ok(None);
+    }
+    let field = |key: &str, alt: Option<&str>, fallback: &str| -> Result<String, ()> {
+        let mut val = obj.get(key);
+        if val.is_none_or(Value::is_null)
+            && let Some(alt_key) = alt
+        {
+            val = obj.get(alt_key);
+        }
+        match val {
+            None => Ok(fallback.to_string()),
+            Some(Value::String(s)) if !s.is_empty() => Ok(s.clone()),
+            Some(Value::Null) => Ok(fallback.to_string()),
+            Some(_) => Err(()),
+        }
+    };
+    let pid = field("providerID", None, PROVIDER_ID)?;
+    let mid = field("modelID", Some("id"), MODEL_ID)?;
+    Ok(Some(json!({ "providerID": pid, "modelID": mid })))
 }
 
 /// First non-empty line, whitespace-compacted, char-truncated.
@@ -119,7 +142,18 @@ pub async fn session_create(core: &Core, body: &Value) -> (u16, Value) {
     {
         sess["agent"] = json!(agent);
     }
-    if let Some(model) = normalize_model(body.get("model")) {
+    // F13: a wrong-typed `model` field is a malformed body → 400, not a
+    // coerced default pair.
+    let model = match normalize_model(body.get("model")) {
+        Ok(m) => m,
+        Err(()) => {
+            return (
+                400,
+                json!({ "error": "invalid model: providerID/modelID must be non-empty strings" }),
+            );
+        }
+    };
+    if let Some(model) = model {
         sess["model"] = model;
     }
     // 查重 + 插入 + 建空消息表在一次加锁里完成（`session_create` 视图方法）。
@@ -210,7 +244,17 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
     if text.is_empty() {
         return (400, json!({ "error": "empty prompt" }));
     }
-    let model_override = normalize_model(body.get("model"));
+    // F13: a wrong-typed `model` field is a malformed body → 400 before any
+    // side effect (no message, no persisted default, no session update).
+    let model_override = match normalize_model(body.get("model")) {
+        Ok(m) => m,
+        Err(()) => {
+            return (
+                400,
+                json!({ "error": "invalid model: providerID/modelID must be non-empty strings" }),
+            );
+        }
+    };
     if let Some(model) = &model_override {
         write::persist_default_if_unconfigured(core, model);
         let updated_info = core.session_ensure_and_update(
@@ -361,8 +405,18 @@ pub async fn session_prompt(core: &Arc<Core>, sid: &str, body: &Value) -> (u16, 
 /// `POST /session/<sid>/model` — 切换会话模型；真实 provider 且未配默认时
 /// 固化全局默认；已有会话即时更新并发布 `session.updated`。
 pub async fn session_switch_model(core: &Core, sid: &str, body: &Value) -> (u16, Value) {
-    let model = normalize_model(body.get("model"))
-        .unwrap_or_else(|| json!({ "providerID": PROVIDER_ID, "modelID": MODEL_ID }));
+    // F13: a wrong-typed `model` field is a malformed body → 400, not a
+    // coerced default pair.
+    let model = match normalize_model(body.get("model")) {
+        Ok(Some(m)) => m,
+        Ok(None) => json!({ "providerID": PROVIDER_ID, "modelID": MODEL_ID }),
+        Err(()) => {
+            return (
+                400,
+                json!({ "error": "invalid model: providerID/modelID must be non-empty strings" }),
+            );
+        }
+    };
     write::persist_default_if_unconfigured(core, &model);
     let existing = core.session_update(sid, |sess| {
         sess["model"] = model.clone();

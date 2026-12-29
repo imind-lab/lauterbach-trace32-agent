@@ -1,7 +1,7 @@
 //! `sessions` 端点的测试（Backend Modularization Task 4：从 `rest/mod.rs` 的
 //! `mod tests` 搬入，断言逐字不变）。
 //!
-//! 三组断言对象：
+//! 四组断言对象：
 //! - `turn_and_prompt` —— 「未配置模型不是错误」与 busy 防重入：未配置时弹
 //!   `/connect` 引导后立即 idle、不落消息、不 spawn 回合；同一会话已有在飞回合时
 //!   不 spawn 第二个；abort 无在飞回合回 `aborted=false`。
@@ -9,6 +9,8 @@
 //!   的消息写回，且必须让 TUI 有东西可反应。
 //! - `session_model` —— 会话模型切换 / prompt 携带模型 / 建会话默认模型对：
 //!   落盘 `config.json`、更新会话、发布 `session.updated`。
+//! - `session_model_f13` —— 类型错误的 `model` 字段必须被拒绝而不是 coerced
+//!   （F13）。单独一个文件：`tests/source_size.rs` 的 500 行门禁。
 
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -449,3 +451,8 @@ mod session_model {
         assert_eq!(s2["model"], json!({"providerID": "p", "modelID": "m"}));
     }
 }
+
+// F13 的测试住在独立文件（`tests/session_model_f13.rs`，由 `sessions.rs` 的
+// `#[cfg(test)] mod tests` 挂进来）：500 行门禁（`tests/source_size.rs`）把
+// 本文件顶到了 550 行，拆分办法与 `state/events_tests.rs`、
+// `agent/events/runtime/tests.rs` 一致 —— 测试模块随被测代码走。
