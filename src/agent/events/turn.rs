@@ -110,6 +110,13 @@ pub trait TurnRuntime: Send + Sync {
     /// 上发生在 `ensure` 里，因为只有那里拿得到 runtime 实例（详见
     /// [`AgentRuntimeSeam::ensure`] 的注释）。
     fn set_session(&self, sid: &str);
+    /// 开新回合：清掉本会话的同回合审批去重表（F5）。
+    ///
+    /// CLAUDE.md 把「复用上一次决策」限定在「同一轮内」，所以这张表必须在
+    /// 回合边界清掉 —— 不清就成了「同 handler 生命周期内复用」，第二回合的
+    /// 重复写会直接吃第一回合的回执。与 `set_session` 一样，绑定与清表都发生
+    /// 在 `ensure` 里（那里才拿得到 runtime 实例）。
+    fn begin_turn(&self);
 }
 
 /// 回合的固定 user 身份（与 `ensure_adk_session` 建会话时用的同一个）。
@@ -263,6 +270,15 @@ impl TurnRuntime for AgentRuntimeSeam {
         Ok(())
     }
 
+    /// 同 `set_session` 的理由：清表必须打在**本轮实际要用的那个** runtime 的
+    /// handler 上（缓存命中时那是上一轮建的同一个 handler），所以与绑定同处
+    /// `ensure`。编排第 4 步的 `rt.begin_turn()` 走的就是这条路径。
+    fn begin_turn(&self) {
+        if let Some(rt) = self.runtime.lock().unwrap().as_ref() {
+            rt.begin_turn();
+        }
+    }
+
     async fn run(&self, sid: &str, text: &str) -> crate::adk::Result<TurnStream> {
         // `ensure` 一定在 `run` 之前被编排调用（`run_turn_inner` 第 3 步 → 第 5
         // 步），所以这里的 `expect` 针对的是接缝自己的调用契约，不是用户输入。
@@ -368,6 +384,11 @@ async fn run_turn_inner(
     //    —— 那是唯一拿得到本轮 runtime 实例的地方，也是唯一能保持「绑的就是本轮
     //    要跑的那个」的位置。这一步对生产实现是 no-op，保留只为让编排不必区分实现。
     rt.set_session(sid);
+    // 同回合去重表必须在新回合开头清掉（F5）：「同一轮内复用决策」若不在这
+    // 里收口，就会变成「同 handler 生命周期内复用」—— 第二回合的重复写会
+    // 直接吃第一回合的回执，连弹窗都没有。绑定 sid 与清表都在这个位置：
+    // 这里是唯一拿得到「本轮 runtime 实例」的地方。
+    rt.begin_turn();
     // 会话 id 校验留在这里：失败要走 `startup_failed`（❌ part + 收口契约），而
     // 那条路径要 `cell` / `ph` / `stream` 都在手边 —— 塞进接缝就得让接缝的失败以
     // 另一种错误类型出现，把编排的错误处理劈成两半。

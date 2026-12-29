@@ -50,8 +50,15 @@ pub struct Core {
     pending_perm: Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>,
     /// rid → the `permission.asked` payload (for the reply envelope/list).
     pending_perm_meta: Mutex<HashMap<String, Value>>,
-    /// Tool names the user "always" approved (session-lifetime memory).
-    always_allowed: Mutex<BTreeSet<String>>,
+    /// Per-session standing "always" rules: sid → the `tool + canonical args`
+    /// keys the user clicked "always" on. Scoped per session so one session's
+    /// approval never releases another's (CLAUDE.md's approval semantics are
+    /// per-session, and a key of the bare tool name released *every* argument
+    /// set process-wide).
+    always_allowed: Mutex<BTreeMap<String, BTreeSet<String>>>,
+    /// Per-session same-turn dedupe: sid → the (tool + canonical args) keys the
+    /// user has already been asked about this turn. Cleared by `begin_turn`.
+    turn_perm: Mutex<BTreeMap<String, BTreeSet<String>>>,
     /// Lazily assembled agent runtimes, cached per session (Task 10).
     agents: Mutex<BTreeMap<String, Arc<crate::agent::AgentRuntime>>>,
     /// In-flight turns: sid → cancellation token (Task 10).
@@ -63,7 +70,8 @@ impl Core {
         Self {
             pending_perm: Mutex::new(HashMap::new()),
             pending_perm_meta: Mutex::new(HashMap::new()),
-            always_allowed: Mutex::new(BTreeSet::new()),
+            always_allowed: Mutex::new(BTreeMap::new()),
+            turn_perm: Mutex::new(BTreeMap::new()),
             settings: RwLock::new(settings),
             sessions: Mutex::new(BTreeMap::new()),
             messages: Mutex::new(BTreeMap::new()),
@@ -162,12 +170,22 @@ pub trait SessionStore: Send + Sync {
 /// 待批请求与 standing "always" 名单。
 ///
 /// 这是审批模块的唯一入口：它拿不到会话、设置或 runtime，只能登记待批、
-/// 落回执、记住用户点过「总是允许」的工具。
+/// 落回执、记住用户点过「总是允许」的 (工具, 参数) 对。
 pub trait Approvals: Send + Sync {
-    /// 该工具是否已被用户「总是允许」。
-    fn always_allowed_contains(&self, tool: &str) -> bool;
-    /// 记住一个「总是允许」的工具。
-    fn always_allowed_insert(&self, tool: &str);
+    /// 该会话内是否已就这个 (工具, 参数) 对用户点过「总是允许」（standing rule）。
+    ///
+    /// 按 sid 分表，所以一个会话的「总是允许」不会放行另一个会话 —— CLAUDE.md
+    /// 的审批语义是会话内的，且跨会话放行等于把 A 的授权搬到 B 身上。
+    fn always_allowed_contains(&self, sid: &str, key: &str) -> bool;
+    /// 记住该会话内一对「总是允许」的 (工具, 参数)。
+    fn always_allowed_insert(&self, sid: &str, key: &str);
+    /// 该会话内是否已就这个 (工具, 参数) 问过用户（同回合去重）。
+    fn turn_perm_contains(&self, sid: &str, key: &str) -> bool;
+    /// 记下同回合已问过的一对。
+    fn turn_perm_insert(&self, sid: &str, key: &str);
+    /// 清掉某会话的同回合去重表（`begin_turn` 调；不清则「同回合」会
+    /// 悄悄扩大成「同 handler 生命周期」）。
+    fn turn_perm_clear(&self, sid: &str);
     /// 待批 rid 数（测试断言「超时后两张表都清空」用）。
     ///
     /// 只读长度，不给任何新能力类：`Approvals` 本来就允许往这张表插入与取走，
@@ -362,12 +380,42 @@ impl SessionStore for Core {
 }
 
 impl Approvals for Core {
-    fn always_allowed_contains(&self, tool: &str) -> bool {
-        self.always_allowed.lock().unwrap().contains(tool)
+    fn always_allowed_contains(&self, sid: &str, key: &str) -> bool {
+        self.always_allowed
+            .lock()
+            .unwrap()
+            .get(sid)
+            .is_some_and(|s| s.contains(key))
     }
 
-    fn always_allowed_insert(&self, tool: &str) {
-        self.always_allowed.lock().unwrap().insert(tool.to_string());
+    fn always_allowed_insert(&self, sid: &str, key: &str) {
+        self.always_allowed
+            .lock()
+            .unwrap()
+            .entry(sid.to_string())
+            .or_default()
+            .insert(key.to_string());
+    }
+
+    fn turn_perm_contains(&self, sid: &str, key: &str) -> bool {
+        self.turn_perm
+            .lock()
+            .unwrap()
+            .get(sid)
+            .is_some_and(|s| s.contains(key))
+    }
+
+    fn turn_perm_insert(&self, sid: &str, key: &str) {
+        self.turn_perm
+            .lock()
+            .unwrap()
+            .entry(sid.to_string())
+            .or_default()
+            .insert(key.to_string());
+    }
+
+    fn turn_perm_clear(&self, sid: &str) {
+        self.turn_perm.lock().unwrap().remove(sid);
     }
 
     fn pending_perm_len(&self) -> usize {

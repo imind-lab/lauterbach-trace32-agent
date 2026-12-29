@@ -168,6 +168,8 @@ impl TurnRuntime for FakeRuntime {
     fn set_session(&self, sid: &str) {
         *self.session.lock().unwrap() = Some(sid.to_string());
     }
+
+    fn begin_turn(&self) {}
 }
 
 /// 一个「装配就失败」的假件：`ensure` 直接回错，覆盖 `run_turn` 里
@@ -199,6 +201,8 @@ impl TurnRuntime for FailingRuntime {
     }
 
     fn set_session(&self, _sid: &str) {}
+
+    fn begin_turn(&self) {}
 }
 
 /// 一个「拉起就失败」的假件：`run` 直接回错，覆盖 `rt.run(..)` 返回 `Err` 的分支
@@ -231,6 +235,8 @@ impl TurnRuntime for RunFailingRuntime {
     }
 
     fn set_session(&self, _sid: &str) {}
+
+    fn begin_turn(&self) {}
 }
 
 /// 接线记录器：`ensure` / `set_session` 各自收到什么 sid，以及 `run` 有没有被调到。
@@ -296,6 +302,8 @@ impl TurnRuntime for RecordingRuntime {
     fn set_session(&self, sid: &str) {
         *self.session.lock().unwrap() = Some(sid.to_string());
     }
+
+    fn begin_turn(&self) {}
 }
 
 /// `Arc::new(FakeRuntime) as Arc<dyn TurnRuntime>` 必须能通过类型检查 ——

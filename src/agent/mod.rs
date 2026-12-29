@@ -83,6 +83,16 @@ impl AgentRuntime {
     pub fn set_session(&self, sid: &str) {
         self._hitl.set_session(sid);
     }
+
+    /// Start a fresh turn: drop the session's same-turn approval-dedupe table.
+    ///
+    /// Without this, "same turn" silently becomes "same handler lifetime" —
+    /// a repeat write in turn 2 would reuse turn 1's answer with no dialog.
+    /// CLAUDE.md scopes decision reuse to 「同一轮内」, so the table has to die
+    /// at the turn boundary.
+    pub fn begin_turn(&self) {
+        self._hitl.begin_turn();
+    }
 }
 
 /// Wire an OpenAI-compatible model, policy, HITL handler and toolsets into a
