@@ -116,6 +116,18 @@ pub fn apply_profile(
                     kept.push(name.clone());
                 }
             }
+            // **裁决（2026-12-29 评审波 group 1）**：`Unknown` 在对外行为上只有
+            // 一种 —— **所有档位硬拒**。`policy.rs:37` 先一步按分类表把
+            // `Category::Unknown` 拒掉，所以这条 `full` 臂在生产路径上走不到。
+            //
+            // 这里保留 `full` 的 keep + gate，是因为 `apply_profile` 是**纯表**
+            // 函数、不经 `TierPolicy`：单独调它（或将来有人不经 policy 直接用
+            // 这张表）时，「表里有名字但档位置信度低」的工具仍应过审批而不是
+            // 静默消失。**对外唯一事实来源是 policy 层的 Deny**，
+            // `policy.rs::tests::unknown_tool_is_denied_not_gated_in_every_profile`
+            // 钉的就是那条；本函数自己的 `full_keeps_unknown_x_gated_in_full`
+            // 钉的是这张表的内部语义。两层不再互相矛盾：一个说「表怎么分」，
+            // 一个说「对外放不放」。
             Category::Unknown => match profile {
                 SafetyProfile::Readonly | SafetyProfile::Control => excluded.push(name.clone()),
                 SafetyProfile::Full => {
@@ -296,6 +308,33 @@ mod tests {
             r.interrupt.get("write_register").unwrap().when,
             GateWhen::Always
         );
+    }
+
+    /// `apply_profile` 对 `Category::Unknown` 在 `full` 下的**表内**语义：
+    /// keep + gate（不静默丢弃）。
+    ///
+    /// 注意这条**不**是对外行为：对外唯一事实来源是 `TierPolicy`，它先按分类表
+    /// 硬拒 Unknown（`policy.rs::tests::unknown_tool_is_denied_not_gated_in_every_profile`）。
+    /// 两条测试各钉一层，不再像改前那样对同一件事给相反答案。
+    #[test]
+    fn full_keeps_unknown_x_gated_in_full() {
+        let r = apply_profile(
+            &["unknown_x".to_string()],
+            &SafetyProfile::Full,
+            &ProtectedRegions::defaults(),
+        );
+        assert_eq!(r.kept, vec!["unknown_x".to_string()]);
+        assert_eq!(r.interrupt.get("unknown_x").unwrap().when, GateWhen::Always);
+        // readonly / control 下排除。
+        for p in [SafetyProfile::Readonly, SafetyProfile::Control] {
+            let r = apply_profile(
+                &["unknown_x".to_string()],
+                &p,
+                &ProtectedRegions::defaults(),
+            );
+            assert!(r.excluded.contains(&"unknown_x".to_string()), "{p}");
+            assert!(!r.kept.contains(&"unknown_x".to_string()), "{p}");
+        }
     }
 
     #[test]
