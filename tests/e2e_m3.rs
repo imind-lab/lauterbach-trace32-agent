@@ -755,8 +755,8 @@ async fn abort_during_slow_turn_marks_aborted() {
     b.finish();
 }
 
-/// F2 契约测试：缓存命中的第二轮，abort 必须停住**我们的回合**并满足收口契约
-/// （⏹ 文本 + aborted 完结帧 + idle 尾部），且**不得再发任何模型请求或工具调用**。
+/// F2 契约测试：缓存命中的第二轮，abort 必须**停住回合**并完整收口，且
+/// **不得再发任何模型请求或工具调用**。
 ///
 /// **这条测试钉不住「adk 侧令牌陈旧」这个 bug 本身**（2026-12-29 实测定论）：
 /// 改前实测与改后一样停在 3 个请求 —— 因为 abort 一旦触发，`run_turn` 的
@@ -765,12 +765,28 @@ async fn abort_during_slow_turn_marks_aborted() {
 /// 「停不住时下一个模型请求照常发出」这条前提在本编排里**不成立**：即使只取消
 /// 在飞回合令牌（改前行为），adk run 也会被流丢弃顺带停住。brief 要求「说不清
 /// 就明说并钉最接近的不变量」—— 这条测试钉的不变量是：**缓存命中轮的 abort
-/// 收口契约完整 + 停住后零续跑请求、零续跑工具调用**（任何编排下都必须成立）。
+/// 停住回合、完整收口、零续跑请求、零续跑工具调用**（任何编排下都必须成立）。
 /// 真正钉住根令牌不变量的是单元测试
 /// `src/agent/events/runtime/tests.rs::cached_turn_cancel_semantics_use_session_root_token`
 /// （其中「根令牌不被回合取消波及」一条在改前是红的），以及 F2 修复本身
 /// （`Runner::interrupt` + 会话根令牌，是「不停流丢弃、继续排空」的宿主与
 /// durable/steering 路径上唯一正确的取消方式）。
+///
+/// **收口断言为什么不能只等 `⏹ 已取消`**（2026-12-29 定因，修掉一条 ~1/5 的
+/// 竞态）：`session_abort` 同时取消两层 —— 我们的在飞回合令牌（`running_cancel`）
+/// 与 adk 侧那一轮的 child（`Runner::interrupt`）。`run_turn` 消费循环的
+/// `select!` 因此有**两条都合法**的收尾路径：
+///
+/// - **令牌分支**：`tok.cancelled()` 先就绪 → `finish_cancelled` 发
+///   `⏹ 已取消` + `error.state = "aborted"` + idle；
+/// - **排空分支**：adk 的 child 先被取消，在飞工具立刻以
+///   `outcome_unknown` 收口并发出终帧 → `es.next()` 先就绪 → 循环把这张
+///   aborted 工具卡片 + 终帧发完，流自然结束 → 走 `finish_contract`
+///   （**没有** `⏹` 文本、**没有** `error.state`）。
+///
+/// 改前这里只等 `⏹`，于是「排空分支」赢的那些次直接烧到 15 s 帧超时。两条路径
+/// 都满足 F2 的不变量（回合停住、零续跑），所以断言改成接受两者之一，再各自
+/// 校验自己那条的完整收口 —— 断言强度不降，只是不再钉一条**不保证**的帧序。
 ///
 /// 脚本（工具轮与文本轮分开 —— 混在一轮里 adk 会循环，见 `stub_llm` 的唯一
 /// call id）：轮1 `get_state` + 终文本；轮2 起 `get_slow_state`（`get_` 前缀
@@ -784,7 +800,6 @@ async fn abort_during_slow_turn_marks_aborted() {
 ///   到达，计数 ≥ 4。
 /// - **`get_slow_state` 恰 1 次**：每轮至多一次 —— 停不住时慢工具做完后续跑
 ///   循环会再次索要它。
-/// - 收口契约与场景 4 相同（⏹ 文本 + aborted 完结帧 + idle 尾部）。
 #[tokio::test]
 async fn cancel_during_cached_turn_stops_run() {
     let mut b = Backend::spawn(cached_abort_script(), "readonly").await;
@@ -810,37 +825,43 @@ async fn cancel_during_cached_turn_stops_run() {
 
     // 轮2：**缓存命中**（同一会话、同一模型）。等占位 🤔 —— 轮2 的模型请求
     // 已发出并应答了工具调用，此刻 `get_slow_state` 正在 3 s 睡眠里。
+    //
+    // 谓词必须带「这条就是本轮那张工具卡片」两个条件，不能只看 `status ==
+    // "running"`：`wait_for` 从不丢帧（不匹配就存回 `pending`），所以轮1 那张
+    // **已完成**的卡片会被反复重查；一旦只按 status 匹配，「排空分支」赢的那次
+    // abort 会在轮2 的卡片到达之前就命中轮1 的 completed 帧，abort 于是打在
+    // 空闲会话上（`aborted:false`），下面的断言全部失去意义。
+    //
+    // `status == "running"` 同时把 abort 钉进「工具在飞、应答未回」的窗口：
+    // 这张卡片一旦发出，慢工具就已经在 3 s 睡眠里了。
     prompt(&mut b, "ses_f", "第二回合").await;
     b.wait_for(
         |f| is_part_event(f) && part_text(f).starts_with('🤔'),
         "轮2: 占位 🤔",
     )
     .await;
-    b.wait_for(
-        |f| {
-            is_part_event(f)
-                && part_type(f) == "tool"
-                && f["frame"]["payload"]["properties"]["part"]["tool"] == " get_slow_state"
-                && f["frame"]["payload"]["properties"]["part"]["state"]["status"] == "running"
-        },
-        "轮2: 慢工具 running",
-    )
-    .await;
+    let running = b
+        .wait_for(
+            |f| {
+                is_part_event(f)
+                    && part_type(f) == "tool"
+                    && f["frame"]["payload"]["properties"]["part"]["tool"] == " get_slow_state"
+                    && f["frame"]["payload"]["properties"]["part"]["state"]["status"] == "running"
+            },
+            "轮2: 慢工具 running",
+        )
+        .await;
+    let running_msg = running["frame"]["payload"]["properties"]["part"]["messageID"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
     let body = b
         .rest("POST", "/session/ses_f/abort", json!({}), "abort 轮2")
         .await;
     assert_eq!(body["aborted"], true, "有在飞回合必须立即回 aborted:true");
 
-    // 收口契约与场景 4 相同（⏹ 文本 + aborted 完结帧 + idle 尾部）。
-    b.wait_for(
-        |f| is_part_event(f) && part_text(f).contains("⏹ 已取消"),
-        "轮2: 已取消文本",
-    )
-    .await;
-    assistant_done(&mut b, "abort-cached", |f| {
-        f["frame"]["payload"]["properties"]["info"]["error"]["state"] == "aborted"
-    })
-    .await;
+    // 收口：两条都合法的路径（见上面 doc comment），各自校验完整收口。
+    let via = abort_closeout(&mut b, &running_msg, "abort-cached").await;
     wait_idle(&mut b, "ses_f", "abort-cached").await;
 
     // 给足时间让「如果取消没停住 adk run」的续跑发生：慢工具还要睡约 2.5s，
@@ -862,7 +883,73 @@ async fn cancel_during_cached_turn_stops_run() {
         1,
         "慢工具每轮至多一次：abort 后不得再发生工具调用（实际 {tools:?}）"
     );
+    // 收口路径**只记录不断言** —— 断言哪条赢就是把竞态重新钉回去。走到其中
+    // 一条由 `abort_closeout` 的 `wait_for` 保证（命中不了直接 panic）。
+    let _via = via;
     b.finish();
+}
+
+/// abort 走的是哪条收口路径。两条都合法（定因见
+/// [`cancel_during_cached_turn_stops_run`] 的 doc comment）。
+enum AbortCloseout {
+    /// `⏹ 已取消` 文本先到：`finish_cancelled` 还打了 `error.state = "aborted"`。
+    Token,
+    /// 在飞工具先以 `outcome_unknown` 收口：流自然结束走 `finish_contract`，
+    /// **没有** `error.state`。
+    Drained,
+}
+
+/// abort 后的收口校验，**两条都合法**的路径二选一。
+///
+/// - [`AbortCloseout::Token`]：`⏹ 已取消` 文本 part 先到；
+/// - [`AbortCloseout::Drained`]：在飞工具先以 `outcome_unknown` 收口 —— 本轮
+///   那张卡片（`messageID == running_msg`）被改成 `completed` 且 output 带
+///   `outcome_unknown`。
+///
+/// 两条都必须以 `message.updated`（assistant `time.completed`）收尾，这里统一
+/// 校验；idle 尾部由调用方的 [`wait_idle`] 接着校验。返回值是走的那条，**只
+/// 记录不断言** —— 断言哪条赢就是把竞态重新钉回去。
+///
+/// `running_msg` 用来把「本轮那张卡片」与轮1 的卡片分开：`wait_for` 不丢帧，
+/// 轮1 的 completed 卡片一直在 `pending` 里，不加这个条件就会先命中它。
+async fn abort_closeout(b: &mut Backend, running_msg: &str, label: &str) -> AbortCloseout {
+    // `⏹` 只在令牌分支出现；排空分支等不到它，但会等得到被取消的那张卡片。
+    // 两个谓词合成一次扫描，谁先到就算谁 —— 不能串行两个 wait_for：帧流单次
+    // 消费，第二个会永远等不到第一个吞掉的那帧。
+    let stop = b
+        .wait_for(
+            |f| {
+                if is_part_event(f) && part_text(f).contains("⏹ 已取消") {
+                    return true;
+                }
+                is_part_event(f)
+                    && part_type(f) == "tool"
+                    && f["frame"]["payload"]["properties"]["part"]["messageID"] == running_msg
+                    && f["frame"]["payload"]["properties"]["part"]["state"]["status"] == "completed"
+                    && f["frame"]["payload"]["properties"]["part"]["state"]["output"]
+                        .as_str()
+                        .is_some_and(|o| o.contains("outcome_unknown"))
+            },
+            &format!("{label}: abort 收口（⏹ 文本 或 被取消的工具卡片）"),
+        )
+        .await;
+    let via = if is_part_event(&stop) && part_text(&stop).contains("⏹ 已取消") {
+        AbortCloseout::Token
+    } else {
+        AbortCloseout::Drained
+    };
+
+    // 两条路径共同的尾部：assistant 完结帧（`time.completed`）。令牌分支再多
+    // 一条 `error.state = "aborted"`；排空分支按定义没有它，所以这一条只能
+    // 在令牌分支上断言。
+    assistant_done(b, label, |f| match via {
+        AbortCloseout::Token => {
+            f["frame"]["payload"]["properties"]["info"]["error"]["state"] == "aborted"
+        }
+        AbortCloseout::Drained => true,
+    })
+    .await;
+    via
 }
 
 /// 轮1 `get_state` + 续跑文本；轮2 `get_slow_state`（3 s，abort 窗口）+
