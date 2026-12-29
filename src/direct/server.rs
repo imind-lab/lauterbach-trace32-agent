@@ -366,8 +366,14 @@ pub async fn run_server() -> i32 {
 mod tests {
     use super::*;
 
+    // **fd 必须串行使用**：测试线程共享进程 fd 表，`dup2` 会动 fd 1，并发的
+    // `dup`/`pipe` 可能撞上它（2026-12-29 实测：不加锁时并发的全量跑会
+    // 让多个管道测试一起撞上被搬走的 fd）。锁声明在模块顶部，整组测试共用。
+    static FD_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn frame_writer_writes_only_to_fd() {
+        let _g = FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut fds = [0i32; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         let w = FrameWriter { fd: fds[1] };
@@ -384,6 +390,7 @@ mod tests {
 
     #[test]
     fn frame_writer_reports_failure_on_closed_pipe() {
+        let _g = FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // The read end is closed: the write must fail (EPIPE — SIGPIPE is
         // ignored by the Rust runtime), and the pump uses that as "TUI gone".
         let mut fds = [0i32; 2];
@@ -405,10 +412,6 @@ mod tests {
     // 缺了它们守卫就是「怎么都过」的死代码）；以及 `dup2` 成功半边真的把
     // fd1 指到新目标、私有 fd 上的写不受影响。完整启动路径的失败分支靠
     // 目检：每个分支都关 fd、打 stderr、在任何 writer 存在之前返回 3。
-    //
-    // **fd 必须串行使用**：测试线程共享进程 fd 表，`dup2` 会动 fd 1，并发的
-    // `dup`/`pipe` 可能撞上它。整组测试挂一把互斥锁。
-    static FD_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn dup_of_a_closed_fd_fails_and_a_writer_on_it_fails() {
