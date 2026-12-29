@@ -54,6 +54,72 @@ fn invalid_profile_and_port_err() {
     std::fs::remove_dir_all(&tmp).ok();
 }
 
+/// **冻结（Task 5 Step 1）**：`config::load` 的三条错误串逐字节。
+///
+/// 这些串经 `direct/server.rs:226`（`[direct] config load failed: {msg}`）
+/// 与 `direct/rest/state.rs:479`（`[direct] 重新加载配置失败: {e}`）进
+/// stderr 审计通道，是用户排障时唯一能看到的原因。Task 5 把它们从
+/// `format!` 搬进 `thiserror` 的 `#[error("...")]` 模板 —— 两处字面量，
+/// 漂移无人察觉，所以这里钉住完整串。
+#[test]
+fn error_text_load_failures_are_byte_frozen() {
+    let tmp = std::env::temp_dir().join(format!(
+        "cfg_frozen_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // profile：旧串 `invalid profile: bogus`（来自 `safety::Error`，transparent 上抬）
+    let e = load(
+        &|k| (k == "TRACE32_PROFILE").then(|| "bogus".into()),
+        &tmp,
+        &tmp,
+    )
+    .unwrap_err();
+    assert_eq!(e.to_string(), "invalid profile: bogus");
+
+    // port：旧串 `invalid T32_PORT 'notaport': invalid digit found in string`
+    let e = load(
+        &|k| (k == "T32_PORT").then(|| "notaport".into()),
+        &tmp,
+        &tmp,
+    )
+    .unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "invalid T32_PORT 'notaport': invalid digit found in string"
+    );
+
+    // regions 非数组：旧串 `TRACE32_REGIONS must be a JSON array`
+    let e = load(
+        &|k| (k == "TRACE32_REGIONS").then(|| "5".into()),
+        &tmp,
+        &tmp,
+    )
+    .unwrap_err();
+    assert_eq!(e.to_string(), "TRACE32_REGIONS must be a JSON array");
+
+    // regions 坏 JSON：旧串 `invalid TRACE32_REGIONS: <serde 文本>`
+    // serde 文本含平台相关的字节偏移，只钉前缀。
+    let e = load(
+        &|k| (k == "TRACE32_REGIONS").then(|| "{ not json".into()),
+        &tmp,
+        &tmp,
+    )
+    .unwrap_err();
+    assert!(
+        e.to_string().starts_with("invalid TRACE32_REGIONS: "),
+        "前缀逐字节：{}",
+        e
+    );
+
+    std::fs::remove_dir_all(&tmp).ok();
+}
+
 #[test]
 fn model_keys_resolve_and_default() {
     let tmp = std::env::temp_dir().join(format!("cfg4_{}", std::process::id()));

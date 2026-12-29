@@ -76,6 +76,99 @@ async fn runtime_assembly_failure_marks_placeholder_and_finishes() {
     assert_eq!(core.running_len(), 0, "回合收尾必须摘除 running 条目");
 }
 
+// ---------------------------------------------------------- 冻结文本
+
+/// **回归保护（Task 5 Step 1）**：装配失败路径的 part 文本逐字节冻结。
+///
+/// 现有断言（[`runtime_assembly_failure_marks_placeholder_and_finishes`]）只钉
+/// `starts_with("❌ agent 启动失败：")` + 两个 `contains`，而
+/// `tests/e2e_m3.rs:775` 更宽（只 `contains("[agent 错误]")`）。三者都抓不到
+/// 「全角 `：` 被改成半角 `:`」或「中间多/少一个空格」这类漂移 —— 而这正是
+/// Task 5 把 `Result<_, String>` 换成 `thiserror` 枚举时最容易碰到的东西：
+/// 枚举的 `#[error("...")]` 模板与旧的 `format!` 模板是两处字面量。
+///
+/// 所以这里断言**完整字符串**：`❌ agent 启动失败：` + `ensure_runtime` 对
+/// `connect_servers` 错误的包装（`MCP 配置加载失败：` / 裸 `Err`）+
+/// `registry` 的 server 名与原因。失败原因里的 OS 文本（`No such file or
+/// directory`）随平台而变，所以只钉到「冒号 + 空格」为止，后面用
+/// `starts_with` 收尾。
+#[tokio::test]
+async fn error_text_startup_failure_is_byte_frozen() {
+    let (_dir, core, mut frames) = tmp("frozen-asm", cfg_with_mcp(broken_mcp()), broken_mcp());
+    let sid = "ses_frozen_asm";
+    open_session(&core, sid);
+
+    let rt = AgentRuntimeSeam::new(core.clone());
+    run_turn(Arc::new(rt), core.clone(), sid.to_string(), "hi".into()).await;
+
+    let bad = frames
+        .wait_for(
+            |f| {
+                frame_type(f) == "message.part.updated"
+                    && part_of(f)["error"] == true
+                    && part_of(f)["text"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with('❌'))
+            },
+            "❌ part",
+        )
+        .await;
+    let text = part_text(&part_of(&bad));
+
+    // 逐字面前缀：`❌ agent 启动失败：`（全角冒号 U+FF1A，前后无多余空格）。
+    const PREFIX: &str = "❌ agent 启动失败：";
+    assert!(
+        text.starts_with(PREFIX),
+        "前缀逐字节（含全角冒号）：{text:?}"
+    );
+    let rest = &text[PREFIX.len()..];
+    // 后半段是 `ensure_runtime` 的错误串：`connect_servers` 的
+    // `server <名>: 拉起子进程失败: <OS 文本>` 原样透传（没有额外包装）。
+    let tail = rest
+        .strip_prefix("server bad: 拉起子进程失败: ")
+        .unwrap_or_else(|| panic!("registry 错误串逐字节（`server <名>: 原因: `）：{rest:?}"));
+    // OS 文本随平台而变（macOS/Linux/Windows 各不同），只钉「非空、无残留冒号」。
+    assert!(!tail.is_empty(), "OS 原因不可为空：{text:?}");
+    assert!(!text.contains("agent 启动失败:"), "半角冒号漂移：{text:?}");
+}
+
+/// **回归保护（Task 5 Step 1）**：模型流错误路径的 part 文本逐字节冻结
+/// （前导换行 + `\n[agent 错误] ` + adk `AdkError` 的 `Display`）。
+///
+/// 同上一条：`tests/e2e_m3.rs` 只 `contains("[agent 错误]")`，抓不到前导 `\n`
+/// 或 `[agent 错误]` 后那个空格的漂移。adk 的 `Display` 是
+/// `{component}.{category}: {message}`（`adk-core-3.0.0/src/error.rs:296`），
+/// 这里连那半截一起钉住。
+#[tokio::test]
+async fn error_text_stream_error_is_byte_frozen() {
+    let (_dir, core, mut frames) = tmp("frozen-err", cfg_with_mcp(empty_mcp()), empty_mcp());
+    let sid = "ses_frozen_err";
+    open_session(&core, sid);
+
+    let rt = FakeRuntime::new()
+        .with_events(vec![
+            FakeRuntime::text_event("前文"),
+            FakeRuntime::text_event("不会到达"),
+        ])
+        .with_error_at(1);
+    run_turn(Arc::new(rt), core.clone(), sid.to_string(), "hi".into()).await;
+
+    let bad = frames
+        .wait_for(
+            |f| {
+                frame_type(f) == "message.part.updated"
+                    && part_text(&part_of(f)).contains("[agent 错误]")
+            },
+            "[agent 错误] part",
+        )
+        .await;
+    let text = part_text(&part_of(&bad));
+    assert_eq!(
+        text, "前文\n[agent 错误] model.internal: 模型流中途错误",
+        "前导换行 + 前缀 + adk Display 逐字节"
+    );
+}
+
 // ---------------------------------------------------------- 分支 ④
 
 /// 模型流中途错误 → `\n[agent 错误] {err}` part（`error: true`）+ 收口契约。

@@ -17,8 +17,9 @@ pub use parse::{
     ConfigMcpEntry, ModelSettings, mcp_servers_from_config, model_settings_from_config,
 };
 pub use write::{
-    config_json_path, ensure_model_level_defaults, load_config_json, remove_provider_api_key,
-    save_provider_api_key, save_provider_models, set_default_model, write_config_json,
+    Error, config_json_path, ensure_model_level_defaults, load_config_json,
+    remove_provider_api_key, save_provider_api_key, save_provider_models, set_default_model,
+    write_config_json,
 };
 
 #[cfg(test)]

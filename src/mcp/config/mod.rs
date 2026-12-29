@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use crate::config::Config;
 use crate::config_json::{self, ConfigMcpEntry};
+use crate::mcp::Error;
 
 /// MCP server transport kind。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,47 +51,58 @@ fn string_map(entry: &serde_json::Map<String, Value>, key: &str) -> BTreeMap<Str
         .unwrap_or_default()
 }
 
-fn parse_servers_file(path: &Path) -> Result<Vec<ServerConfig>, String> {
-    let raw =
-        std::fs::read_to_string(path).map_err(|e| format!("{}: 读取失败: {e}", path.display()))?;
+fn parse_servers_file(path: &Path) -> Result<Vec<ServerConfig>, Error> {
+    let raw = std::fs::read_to_string(path).map_err(|source| Error::Read {
+        path: path.display().to_string(),
+        source,
+    })?;
     let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    let root: Value =
-        serde_json::from_str(text).map_err(|e| format!("{}: 无效 JSON: {e}", path.display()))?;
-    let root_obj = root
-        .as_object()
-        .ok_or_else(|| format!("{}: 顶层必须是对象", path.display()))?;
+    let root: Value = serde_json::from_str(text).map_err(|source| Error::InvalidJson {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let root_obj = root.as_object().ok_or_else(|| Error::RootNotObject {
+        path: path.display().to_string(),
+    })?;
     let obj = match root_obj.get("mcpServers") {
         Some(Value::Object(inner)) => inner,
-        Some(_) => return Err(format!("{}: 顶层必须是对象", path.display())),
+        Some(_) => {
+            return Err(Error::RootNotObject {
+                path: path.display().to_string(),
+            });
+        }
         None => root_obj,
     };
 
     let mut out = Vec::new();
     for (name, value) in obj {
-        let entry = value
-            .as_object()
-            .ok_or_else(|| format!("{}: 条目 {name} 必须是对象", path.display()))?;
+        let entry = value.as_object().ok_or_else(|| Error::EntryNotObject {
+            path: path.display().to_string(),
+            name: name.clone(),
+        })?;
         let name = name.clone();
         match entry.get("transport").and_then(|t| t.as_str()) {
             Some("stdio") => {
                 let cmd = entry
                     .get("command")
                     .and_then(|c| c.as_array())
-                    .ok_or_else(|| {
-                        format!(
-                            "{}: 条目 {name}: stdio 需要 command 字符串数组",
-                            path.display()
-                        )
+                    .ok_or_else(|| Error::StdioNeedsCommand {
+                        path: path.display().to_string(),
+                        name: name.clone(),
                     })?;
                 let command = cmd
                     .iter()
                     .map(|c| c.as_str().map(str::to_string))
                     .collect::<Option<Vec<_>>>()
-                    .ok_or_else(|| {
-                        format!("{}: 条目 {name}: command 元素必须是字符串", path.display())
+                    .ok_or_else(|| Error::CommandNotStrings {
+                        path: path.display().to_string(),
+                        name: name.clone(),
                     })?;
                 if command.is_empty() {
-                    return Err(format!("{}: 条目 {name}: command 不能为空", path.display()));
+                    return Err(Error::CommandEmpty {
+                        path: path.display().to_string(),
+                        name: name.clone(),
+                    });
                 }
                 let mut env = string_map(entry, "env");
                 if env.is_empty() {
@@ -110,11 +122,9 @@ fn parse_servers_file(path: &Path) -> Result<Vec<ServerConfig>, String> {
                     .get("url")
                     .and_then(|u| u.as_str())
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        format!(
-                            "{}: 条目 {name}: streamable_http 需要非空 url",
-                            path.display()
-                        )
+                    .ok_or_else(|| Error::HttpNeedsUrl {
+                        path: path.display().to_string(),
+                        name: name.clone(),
                     })?;
                 out.push(ServerConfig {
                     name,
@@ -126,16 +136,17 @@ fn parse_servers_file(path: &Path) -> Result<Vec<ServerConfig>, String> {
                 });
             }
             Some(other) => {
-                return Err(format!(
-                    "{}: 条目 {name}: 未知 transport {other}",
-                    path.display()
-                ));
+                return Err(Error::UnknownTransport {
+                    path: path.display().to_string(),
+                    name: name.clone(),
+                    transport: other.to_string(),
+                });
             }
             None => {
-                return Err(format!(
-                    "{}: 条目 {name}: 缺 transport 字段",
-                    path.display()
-                ));
+                return Err(Error::MissingTransport {
+                    path: path.display().to_string(),
+                    name: name.clone(),
+                });
             }
         }
     }
@@ -143,7 +154,7 @@ fn parse_servers_file(path: &Path) -> Result<Vec<ServerConfig>, String> {
 }
 
 /// Parse `mcpServers.json`（不注入 home 回退；`HOME` 不存在视为无用户配置）。
-pub fn parse_servers(path: &Path) -> Result<Vec<ServerConfig>, String> {
+pub fn parse_servers(path: &Path) -> Result<Vec<ServerConfig>, Error> {
     let home = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| Path::new("").to_path_buf());
@@ -153,7 +164,7 @@ pub fn parse_servers(path: &Path) -> Result<Vec<ServerConfig>, String> {
 /// Parse `mcpServers.json`，按回退链：给定文件存在则用它；否则仅当文件名是
 /// 默认 `mcpServers.json` 时尝试 config.json `mcp` 段、再试
 /// `~/.trace32-agent/mcpServers.json`；否则报原路径读取失败。
-pub fn parse_servers_with_home(path: &Path, home: &Path) -> Result<Vec<ServerConfig>, String> {
+pub fn parse_servers_with_home(path: &Path, home: &Path) -> Result<Vec<ServerConfig>, Error> {
     if path.exists() {
         return parse_servers_file(path);
     }

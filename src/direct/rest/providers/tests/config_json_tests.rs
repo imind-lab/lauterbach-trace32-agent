@@ -300,3 +300,51 @@ async fn provider_model_add_validates_and_merges() {
         assert_eq!(b, json!({"providerID": "p", "modelID": mid, "name": null}));
     }
 }
+
+// ---------------------------------------------------------- 冻结文本
+
+/// **回归保护（Task 5 Step 1）**：`config.json` 写盘失败 → `rest_reply` body 的
+/// `error` 字段逐字节冻结。
+///
+/// 这条钉的是 `direct/rest/write.rs:168-171`（`save_provider_api_key` 失败 →
+/// `(500, {"error": e})`）与 `:298`（`remove_provider_api_key` 同形）——错误串
+/// **原样**进 body，不再包一层。Task 5 把 `config_json` 的 `Result<_, String>`
+/// 换成 `thiserror` 枚举后，`e` 变成枚举的 `Display`，模板必须逐字节复现旧的
+/// `format!` 串（`create {路径}: {原因}` / `write {路径}: {原因}` /
+/// `rename {tmp} -> {路径}: {原因}` / `remove {路径}: {原因}`）。
+///
+/// 失败注入方式：把 `.trace32-agent` 换成**文件**，`create_dir_all` 必失败。
+/// OS 原因文本随平台而变，所以逐字节断言到「`create <路径>: `」为止，尾巴用
+/// `starts_with` + 非空收尾。
+#[tokio::test]
+async fn error_text_config_json_write_failure_freezes_rest_error_field() {
+    let home = tmp_home("frozen-write-fail");
+    // 把 `.trace32-agent` 换成**普通文件**：`write_config_json` 的
+    // `create_dir_all(<home>/.trace32-agent)` 必失败（`NotADirectory`）。
+    // `tmp_home` 已经建好了这个目录，所以先删再建文件。
+    std::fs::remove_dir(home.join(".trace32-agent")).unwrap();
+    std::fs::write(home.join(".trace32-agent"), "not a dir").unwrap();
+    let c = core(loaded_cfg(&home));
+    let q = json!({});
+
+    let (st, b) = handle_rest(&c, "PUT", "/auth/frozen", &q, &json!({"key": "sk-1"})).await;
+    assert_eq!(st, 500, "写盘失败必须是 500：{b}");
+    let err = b["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("error 字段缺失：{b}"));
+
+    // `create <home>/.trace32-agent: <OS 原因>` —— 前缀逐字节，含冒号与空格。
+    let want_prefix = format!("create {}/.trace32-agent: ", home.display());
+    assert!(
+        err.starts_with(&want_prefix),
+        "前缀不匹配（期望 `{want_prefix}`）：完整串 = {err:?}"
+    );
+    // 完整串 = 前缀 + 非空 OS 原因（平台相关，只钉非空）。
+    assert!(err.len() > want_prefix.len(), "OS 原因不可为空：{err:?}");
+
+    // 同一失败注入下重试一次：串必须稳定（不是一次性错误）。
+    let (st_again, b_again) =
+        handle_rest(&c, "PUT", "/auth/frozen", &q, &json!({"key": "sk-2"})).await;
+    assert_eq!(st_again, 500);
+    assert_eq!(b_again["error"], b["error"], "失败串必须可复现");
+}

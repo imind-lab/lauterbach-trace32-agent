@@ -29,6 +29,32 @@ use crate::config::Config;
 use crate::safety::hitl::HitlHandler;
 use crate::safety::policy::TierPolicy;
 
+/// `agent` 模块的分层错误（Backend Modularization Task 5）。
+///
+/// **`Display` 输出逐字节复现旧 `String`**：`assemble` 的错误经
+/// `agent/events/runtime.rs:137` 的 `agent 装配失败：{e}` 包装后成为
+/// `ensure_runtime` 的 `Err`，最终落在 `agent/events/turn.rs:195` 的
+/// `❌ agent 启动失败：{err}` part 文本上（用户在 TUI 里看到的就是这串）。
+/// 冻结判据：`src/agent/events/turn/tests.rs::error_text_startup_failure_is_byte_frozen`。
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// `TRACE32_MODEL` 未配置。旧串：`TRACE32_MODEL is not configured`。
+    #[error("TRACE32_MODEL is not configured")]
+    ModelNotConfigured,
+
+    /// OpenAI 兼容模型客户端构建失败。旧串：`model client: {e}`。
+    #[error("model client: {0}")]
+    ModelClient(#[source] crate::adk::AdkError),
+
+    /// `LlmAgent` 构建失败。旧串：`agent: {e}`。
+    #[error("agent: {0}")]
+    Agent(#[source] crate::adk::AdkError),
+
+    /// `Runner` 构建失败。旧串：`runner: {e}`。
+    #[error("runner: {0}")]
+    Runner(#[source] crate::adk::AdkError),
+}
+
 /// A running agent: the runner and its connected toolsets (ownership kept so
 /// the host can close them on shutdown).
 pub struct AgentRuntime {
@@ -74,16 +100,13 @@ pub fn assemble(
     policy: Arc<TierPolicy>,
     hitl: Arc<HitlHandler>,
     cancel: CancellationToken,
-) -> Result<AgentRuntime, String> {
-    let model = settings
-        .model
-        .as_deref()
-        .ok_or_else(|| "TRACE32_MODEL is not configured".to_string())?;
+) -> Result<AgentRuntime, Error> {
+    let model = settings.model.as_deref().ok_or(Error::ModelNotConfigured)?;
     let llm = OpenAICompatible::new(
         OpenAICompatibleConfig::new(&settings.openai_api_key, model)
             .with_base_url(&settings.openai_base_url),
     )
-    .map_err(|e| format!("model client: {e}"))?;
+    .map_err(Error::ModelClient)?;
 
     let mut builder = crate::adk::agent::LlmAgentBuilder::new("trace32")
         .model(Arc::new(llm))
@@ -91,7 +114,7 @@ pub fn assemble(
     for toolset in &toolsets {
         builder = builder.toolset(Arc::new(toolset.clone()));
     }
-    let agent = builder.build().map_err(|e| format!("agent: {e}"))?;
+    let agent = builder.build().map_err(Error::Agent)?;
 
     let runner = Runner::builder()
         .app_name("trace32-agent")
@@ -111,7 +134,7 @@ pub fn assemble(
             ..crate::adk::RunConfig::default()
         })
         .build()
-        .map_err(|e| format!("runner: {e}"))?;
+        .map_err(Error::Runner)?;
 
     Ok(AgentRuntime {
         runner,

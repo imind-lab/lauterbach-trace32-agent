@@ -5,6 +5,8 @@ use std::str::FromStr;
 
 use serde_json::Value;
 
+use super::Error as SafetyError;
+
 /// Access class of a memory region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
@@ -15,7 +17,7 @@ pub enum Access {
 }
 
 impl FromStr for Access {
-    type Err = String;
+    type Err = SafetyError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
@@ -23,7 +25,7 @@ impl FromStr for Access {
             "rw" => Ok(Access::Rw),
             "flash" => Ok(Access::Flash),
             "reserved" => Ok(Access::Reserved),
-            other => Err(format!("invalid access: {other}")),
+            other => Err(SafetyError::InvalidAccess(other.to_string())),
         }
     }
 }
@@ -50,9 +52,9 @@ pub struct MemoryRegion {
 }
 
 impl MemoryRegion {
-    pub fn new(start: u64, end: u64, name: &str, access: Access) -> Result<Self, String> {
+    pub fn new(start: u64, end: u64, name: &str, access: Access) -> Result<Self, SafetyError> {
         if end < start {
-            return Err(format!("region end {end:#x} < start {start:#x}"));
+            return Err(SafetyError::ReversedRegion { start, end });
         }
         Ok(MemoryRegion {
             start,
@@ -143,13 +145,13 @@ impl ProtectedRegions {
     ///
     /// User entries take priority (checked first). Default entries are retained
     /// unless a user entry *fully* covers them.
-    pub fn from_config(entries: &[RegionConfigEntry]) -> Result<Self, String> {
+    pub fn from_config(entries: &[RegionConfigEntry]) -> Result<Self, SafetyError> {
         let mut user_regions: Vec<MemoryRegion> = Vec::with_capacity(entries.len());
         for entry in entries {
             let start = parse_address(&entry.start)
-                .ok_or_else(|| format!("invalid region start: {}", entry.start))?;
+                .ok_or_else(|| SafetyError::InvalidRegionStart(entry.start.clone()))?;
             let end = parse_address(&entry.end)
-                .ok_or_else(|| format!("invalid region end: {}", entry.end))?;
+                .ok_or_else(|| SafetyError::InvalidRegionEnd(entry.end.clone()))?;
             let access_str = entry.access.as_deref().unwrap_or("ro");
             let access = Access::from_str(access_str)?;
             let name = entry.name.clone().unwrap_or_default();
@@ -245,5 +247,68 @@ mod tests {
             access: None,
         }];
         assert!(ProtectedRegions::from_config(&bad).is_err());
+    }
+
+    /// **冻结（Task 5 Step 1）**：`ProtectedRegions::from_config` /
+    /// `MemoryRegion::new` / `Access::from_str` 的错误串逐字节。
+    ///
+    /// 这些串经 `config::load`（`Error::Safety` transparent 上抬）冒泡到
+    /// `direct/server.rs:226` 的 `[direct] config load failed: {msg}`，是用户
+    /// 排障 `TRACE32_REGIONS` 时唯一能看到的原因。Task 5 把它们从 `format!`
+    /// 搬进 `thiserror` 的 `#[error("...")]` 模板 —— 两处字面量，漂移无人察觉；
+    /// `from_config_bad_entry_errs` 只断言 `is_err()`，抓不到任何文本漂移。
+    #[test]
+    fn error_text_region_failures_are_byte_frozen() {
+        // 非法 access
+        assert_eq!(
+            Access::from_str("carrier_pigeon").unwrap_err().to_string(),
+            "invalid access: carrier_pigeon"
+        );
+        // 尾地址小于首地址（`{end:#x} < {start:#x}`，十六进制带 `0x` 前缀）
+        assert_eq!(
+            MemoryRegion::new(0x2000, 0x1000, "x", Access::Rw)
+                .unwrap_err()
+                .to_string(),
+            "region end 0x1000 < start 0x2000"
+        );
+        // start 解析不出地址（`{}` 插值 `Value` → JSON 文本）
+        let bad_start = vec![RegionConfigEntry {
+            start: json!("nope"),
+            end: json!("0x10"),
+            name: None,
+            access: None,
+        }];
+        assert_eq!(
+            ProtectedRegions::from_config(&bad_start)
+                .unwrap_err()
+                .to_string(),
+            "invalid region start: \"nope\""
+        );
+        // end 解析不出地址
+        let bad_end = vec![RegionConfigEntry {
+            start: json!("0x10"),
+            end: json!("nope"),
+            name: None,
+            access: None,
+        }];
+        assert_eq!(
+            ProtectedRegions::from_config(&bad_end)
+                .unwrap_err()
+                .to_string(),
+            "invalid region end: \"nope\""
+        );
+        // 非法 access 经 from_config 冒泡
+        let bad_access = vec![RegionConfigEntry {
+            start: json!("0x10"),
+            end: json!("0x20"),
+            name: None,
+            access: Some("carrier_pigeon".into()),
+        }];
+        assert_eq!(
+            ProtectedRegions::from_config(&bad_access)
+                .unwrap_err()
+                .to_string(),
+            "invalid access: carrier_pigeon"
+        );
     }
 }

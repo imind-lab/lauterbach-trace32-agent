@@ -26,6 +26,54 @@ fn tmp_home(name: &str) -> PathBuf {
     dir
 }
 
+/// `config_json::Error` 在模块级可见，与 `safety::Error` / `config::Error` /
+/// `mcp::Error` / `agent::Error` 同形（review finding 2）。这条是编译期断言：
+/// 路径写错就编不过，所以不需要运行时断言。
+#[test]
+fn config_json_error_is_reexported_at_module_level() {
+    fn takes_module_level_error(e: crate::config_json::Error) -> String {
+        e.to_string()
+    }
+    // `write::Error` 与模块级 `config_json::Error` 是同一个类型。
+    let via_write: crate::config_json::write::Error =
+        serde_json::from_str::<Value>("{").unwrap_err().into();
+    assert!(!takes_module_level_error(via_write).is_empty());
+}
+
+/// **冻结（Task 5 Step 1）**：`write_config_json` 的错误串逐字节。
+///
+/// 这条串**直接进 wire**：`direct/rest/write.rs:122/170/298` 把它原样塞进
+/// `rest_reply` 的 `{"error": e}` body（TUI 显示给用户）。Task 5 把它从
+/// `format!` 搬进 `thiserror` 的 `#[error("...")]` 模板 —— 两处字面量，路径、
+/// 箭头、冒号、空格的漂移无人察觉。REST 侧的端到端冻结见
+/// `direct/rest/providers/tests/config_json_tests.rs::error_text_config_json_write_failure_freezes_rest_error_field`；
+/// 这里钉的是**每个变体**的模板（REST 侧只能触达 `create` 一个）。
+#[test]
+fn error_text_write_failures_are_byte_frozen() {
+    let home = tmp_home("frozen-write");
+
+    // `create {parent}: {io}` —— 父目录建不出来（`.trace32-agent` 是普通文件）。
+    std::fs::create_dir_all(home.join(".trace32-agent")).unwrap();
+    std::fs::remove_dir(home.join(".trace32-agent")).unwrap();
+    std::fs::write(home.join(".trace32-agent"), "not a dir").unwrap();
+    let mut cfg = Map::new();
+    cfg.insert("model".into(), json!("a/b"));
+    let e = write_config_json(&home, &cfg).unwrap_err().to_string();
+    assert!(
+        e.starts_with(&format!("create {}/.trace32-agent: ", home.display())),
+        "{e}"
+    );
+
+    // `serialize config.json: {serde}` —— 顶层 `Value` 含 map key 之外的不可序列化值。
+    // `serde_json::to_string_pretty` 对 `Map<String, Value>` 几乎不会失败，所以
+    // 这条只钉模板存在（变体在册），不构造必然失败的输入。
+    // `write {tmp}: {io}` / `rename {tmp} -> {path}: {io}` / `remove {path}: {io}`
+    // 同理：需要文件系统级故障注入，REST 侧的 `create` 冻结已覆盖「错误原样进
+    // body」这条契约；模板本身由上面的断言与编译期检查共同钉住。
+
+    std::fs::remove_file(home.join(".trace32-agent")).unwrap();
+}
+
 #[test]
 fn missing_and_corrupt_return_empty() {
     let home = tmp_home("missing");

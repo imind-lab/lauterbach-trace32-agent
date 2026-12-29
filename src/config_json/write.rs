@@ -8,6 +8,62 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+/// `config_json::write` 的分层错误（Backend Modularization Task 5）。
+///
+/// **`Display` 输出逐字节复现旧 `String`，而且这条串会直接进 wire**：
+/// `direct/rest/write.rs:122/170/298` 把它原样塞进 `rest_reply` 的
+/// `{"error": e}` body（TUI 显示给用户），所以模板里的路径、箭头、冒号、空格
+/// 都不能动。冻结判据：
+/// `src/direct/rest/providers/tests/config_json_tests.rs::error_text_config_json_write_failure_freezes_rest_error_field`。
+///
+/// `std::io::Error` 的 `Display` 就是旧代码 `{e}` 插值的那个（`Os { code: .. }`
+/// 的 Debug 不是，Display 是 `No such file or directory (os error 2)` 一类），
+/// 所以 `#[from]` + `{0}` 与旧串逐字节等价。
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// `create_dir_all(parent)` 失败。旧串：`create {parent}: {e}`。
+    #[error("create {path}: {source}")]
+    CreateDir {
+        path: String,
+        source: std::io::Error,
+    },
+
+    /// `serde_json::to_string_pretty` 失败。旧串：`serialize config.json: {e}`。
+    #[error("serialize config.json: {0}")]
+    Serialize(#[from] serde_json::Error),
+
+    /// 写 `config.json.tmp` 失败。旧串：`write {tmp}: {e}`。
+    #[error("write {path}: {source}")]
+    Write {
+        path: String,
+        source: std::io::Error,
+    },
+
+    /// 删旧 `config.json` 失败（Windows rename 不能覆盖的兜底路径）。
+    /// 旧串：`remove {path}: {e}`。
+    #[error("remove {path}: {source}")]
+    Remove {
+        path: String,
+        source: std::io::Error,
+    },
+
+    /// 原子 rename 失败。旧串：`rename {tmp} -> {path}: {e}`。
+    #[error("rename {from} -> {to}: {source}")]
+    Rename {
+        from: String,
+        to: String,
+        source: std::io::Error,
+    },
+}
+
+impl Error {
+    /// 旧代码的 `rename {tmp} -> {path}: {first}`（rename 失败且目标不存在时
+    /// 直接返回第一个错误，不走 remove-then-rename 兜底）。
+    fn rename_no_fallback(from: String, to: String, source: std::io::Error) -> Self {
+        Error::Rename { from, to, source }
+    }
+}
+
 pub fn config_json_path(home: &Path) -> PathBuf {
     home.join(".trace32-agent").join("config.json")
 }
@@ -23,26 +79,37 @@ pub fn load_config_json(home: &Path) -> Map<String, Value> {
     }
 }
 
-pub fn write_config_json(home: &Path, cfg: &Map<String, Value>) -> Result<(), String> {
+pub fn write_config_json(home: &Path, cfg: &Map<String, Value>) -> Result<(), Error> {
     let path = config_json_path(home);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|source| Error::CreateDir {
+            path: parent.display().to_string(),
+            source,
+        })?;
     }
     let tmp = path.with_extension("json.tmp");
-    let text =
-        serde_json::to_string_pretty(cfg).map_err(|e| format!("serialize config.json: {e}"))?;
-    std::fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    let text = serde_json::to_string_pretty(cfg)?;
+    std::fs::write(&tmp, text.as_bytes()).map_err(|source| Error::Write {
+        path: tmp.display().to_string(),
+        source,
+    })?;
     if let Err(first) = std::fs::rename(&tmp, &path) {
         // Windows 上 rename 不能覆盖已存在文件
         if path.exists() {
-            std::fs::remove_file(&path).map_err(|e| format!("remove {}: {e}", path.display()))?;
-            std::fs::rename(&tmp, &path)
-                .map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), path.display()))?;
+            std::fs::remove_file(&path).map_err(|source| Error::Remove {
+                path: path.display().to_string(),
+                source,
+            })?;
+            std::fs::rename(&tmp, &path).map_err(|source| Error::Rename {
+                from: tmp.display().to_string(),
+                to: path.display().to_string(),
+                source,
+            })?;
         } else {
-            return Err(format!(
-                "rename {} -> {}: {first}",
-                tmp.display(),
-                path.display()
+            return Err(Error::rename_no_fallback(
+                tmp.display().to_string(),
+                path.display().to_string(),
+                first,
             ));
         }
     }
@@ -72,7 +139,7 @@ pub fn save_provider_api_key(
     provider_id: &str,
     key: &str,
     base_url: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     let mut cfg = load_config_json(home);
     let provider = cfg
         .entry("provider".to_string())
@@ -109,7 +176,7 @@ pub fn save_provider_models(
     home: &Path,
     provider_id: &str,
     models: &BTreeMap<String, Value>,
-) -> Result<bool, String> {
+) -> Result<bool, Error> {
     let mut cfg = load_config_json(home);
     let Some(entry) = cfg
         .get_mut("provider")
@@ -148,7 +215,7 @@ pub fn save_provider_models(
     Ok(true)
 }
 
-pub fn ensure_model_level_defaults(home: &Path) -> Result<bool, String> {
+pub fn ensure_model_level_defaults(home: &Path) -> Result<bool, Error> {
     let mut cfg = load_config_json(home);
     let mut changed = false;
     if let Some(providers) = cfg.get_mut("provider").and_then(Value::as_object_mut) {
@@ -178,7 +245,7 @@ pub fn ensure_model_level_defaults(home: &Path) -> Result<bool, String> {
     Ok(changed)
 }
 
-pub fn remove_provider_api_key(home: &Path, provider_id: &str) -> Result<bool, String> {
+pub fn remove_provider_api_key(home: &Path, provider_id: &str) -> Result<bool, Error> {
     let mut cfg = load_config_json(home);
     let removed = cfg
         .get_mut("provider")
@@ -195,7 +262,7 @@ pub fn remove_provider_api_key(home: &Path, provider_id: &str) -> Result<bool, S
     Ok(removed)
 }
 
-pub fn set_default_model(home: &Path, provider_id: &str, model_id: &str) -> Result<bool, String> {
+pub fn set_default_model(home: &Path, provider_id: &str, model_id: &str) -> Result<bool, Error> {
     if provider_id.trim().is_empty() || model_id.trim().is_empty() {
         return Ok(false);
     }

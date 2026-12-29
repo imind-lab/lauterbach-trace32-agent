@@ -119,7 +119,7 @@ pub fn provider_model_add(core: &Core, pid_raw: &str, mid_raw: &str, body: &Valu
                 json!({ "providerID": pid, "modelID": mid, "name": display }),
             )
         }
-        Err(e) => (500, json!({ "error": e })),
+        Err(e) => (500, json!({ "error": e.to_string() })),
     }
 }
 
@@ -167,7 +167,7 @@ pub async fn auth_set(core: &std::sync::Arc<Core>, pid_raw: &str, body: &Value) 
     if let Err(e) =
         config_json::save_provider_api_key(&settings.home, &pid, &key, base_url.as_deref())
     {
-        return (500, json!({ "error": e }));
+        return (500, json!({ "error": e.to_string() }));
     }
     core.reload_settings();
     // 用刚落盘内容判定是否需要发现
@@ -295,6 +295,6 @@ pub fn auth_remove(core: &Core, pid_raw: &str) -> (u16, Value) {
             }
             (200, json!(removed))
         }
-        Err(e) => (500, json!({ "error": e })),
+        Err(e) => (500, json!({ "error": e.to_string() })),
     }
 }

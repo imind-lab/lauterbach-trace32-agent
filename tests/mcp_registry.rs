@@ -12,6 +12,10 @@ use trace32_agent::mcp::config::parse_servers;
 use trace32_agent::mcp::registry::{close_all, connect_servers};
 
 /// `McpToolset` 不实现 `Debug`，`unwrap_err` 用不了：取 Err 内容。
+///
+/// Task 5 起 `connect_servers` 回 `trace32_agent::mcp::Error`（thiserror 枚举），
+/// 所以这里取的是它的 `Display` —— 与旧的 `String` 逐字节相同（枚举模板就是
+/// 从旧 `format!` 串搬过来的），断言内容不变。
 fn err_text(
     r: Result<
         Vec<
@@ -19,11 +23,11 @@ fn err_text(
                 trace32_agent::adk::tool::mcp::AdkClientHandler,
             >,
         >,
-        String,
+        trace32_agent::mcp::Error,
     >,
 ) -> String {
     match r {
-        Err(e) => e,
+        Err(e) => e.to_string(),
         Ok(_) => panic!("expected Err"),
     }
 }

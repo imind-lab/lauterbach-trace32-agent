@@ -17,6 +17,37 @@ use crate::config_json::{self, ModelSettings};
 use crate::safety::SafetyProfile;
 use crate::safety::regions::{ProtectedRegions, RegionConfigEntry};
 
+/// `config` 模块的分层错误（Backend Modularization Task 5）。
+///
+/// **`Display` 输出逐字节复现旧 `String`**：`config::load` 的 `Err` 会经
+/// `direct/server.rs:226` 的 `[direct] config load failed: {msg}` 与
+/// `direct/rest/state.rs:479` 的 `[direct] 重新加载配置失败: {e}` 进 stderr
+/// 审计通道。两处都是 `{e}` 直接插值，所以枚举的 `Display` 必须等于旧串。
+/// 冻结判据见本文件 `mod tests::error_text_*`。
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// `TRACE32_PROFILE` / `access` / 区间构造的错误（`safety` 模块的错误原样
+    /// 上抬，不重新包装 —— 包装会多一层前缀，改 Display 输出）。
+    #[error(transparent)]
+    Safety(#[from] crate::safety::Error),
+
+    /// `TRACE32_REGIONS` 不是合法 JSON。旧串：`invalid TRACE32_REGIONS: {e}`。
+    #[error("invalid TRACE32_REGIONS: {0}")]
+    InvalidRegions(serde_json::Error),
+
+    /// `TRACE32_REGIONS` 不是 JSON 数组。
+    /// 旧串：`TRACE32_REGIONS must be a JSON array`。
+    #[error("TRACE32_REGIONS must be a JSON array")]
+    RegionsNotArray,
+
+    /// `T32_PORT` 解析不成 u16。旧串：`invalid T32_PORT '{port_str}': {e}`。
+    #[error("invalid T32_PORT '{port}': {source}")]
+    InvalidPort {
+        port: String,
+        source: std::num::ParseIntError,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub profile: SafetyProfile,
@@ -173,19 +204,15 @@ fn parse_env_file(path: &Path) -> BTreeMap<String, String> {
     map
 }
 
-fn parse_regions(value: Option<Src>) -> Result<ProtectedRegions, String> {
+fn parse_regions(value: Option<Src>) -> Result<ProtectedRegions, Error> {
     let Some(src) = value else {
         return Ok(ProtectedRegions::defaults());
     };
     let json = match src {
         Src::Json(v) => v,
-        Src::Str(s) => {
-            serde_json::from_str(&s).map_err(|e| format!("invalid TRACE32_REGIONS: {e}"))?
-        }
+        Src::Str(s) => serde_json::from_str(&s).map_err(Error::InvalidRegions)?,
     };
-    let arr = json
-        .as_array()
-        .ok_or_else(|| "TRACE32_REGIONS must be a JSON array".to_string())?;
+    let arr = json.as_array().ok_or(Error::RegionsNotArray)?;
     let mut entries = Vec::with_capacity(arr.len());
     for item in arr {
         entries.push(RegionConfigEntry {
@@ -201,7 +228,7 @@ fn parse_regions(value: Option<Src>) -> Result<ProtectedRegions, String> {
                 .map(str::to_string),
         });
     }
-    ProtectedRegions::from_config(&entries)
+    ProtectedRegions::from_config(&entries).map_err(Error::Safety)
 }
 
 /// Load configuration applying the precedence chain (FR-1.1).
@@ -209,7 +236,7 @@ pub fn load(
     get_env: &dyn Fn(&str) -> Option<String>,
     cwd: &Path,
     home: &Path,
-) -> Result<Config, String> {
+) -> Result<Config, Error> {
     let cfg_map = config_json::load_config_json(home);
     let model_settings = config_json::model_settings_from_config(&cfg_map);
     let home_config: BTreeMap<String, Value> = cfg_map.into_iter().collect();
@@ -244,7 +271,10 @@ pub fn load(
         .unwrap_or_else(|| "20000".into());
     let port = port_str
         .parse::<u16>()
-        .map_err(|e| format!("invalid T32_PORT '{port_str}': {e}"))?;
+        .map_err(|source| Error::InvalidPort {
+            port: port_str.clone(),
+            source,
+        })?;
 
     let protocol = resolver
         .string("T32_PROTOCOL")

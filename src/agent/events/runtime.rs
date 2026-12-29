@@ -114,7 +114,15 @@ pub async fn ensure_runtime(
         crate::mcp::config::parse_servers_with_home(&settings.servers, &settings.home)
             .map_err(|e| format!("MCP 配置加载失败：{e}"))?;
     crate::mcp::config::apply_connection_env_defaults(&mut servers, &settings);
-    let toolsets = crate::mcp::registry::connect_servers(&servers).await?;
+    // `connect_servers` 回 `mcp::Error`（Task 5 的分层错误），但本函数的
+    // `Result<_, String>` 是 Task 3 定下的 `TurnRuntime::ensure` 接缝形状，
+    // Task 5 不改它（见 task-5-dispatch-notes.md 第 4 节）。所以这里把
+    // `Display` 转成 `String` —— 与上面 `parse_servers_with_home` 的
+    // `format!("MCP 配置加载失败：{e}")` 同一条边界，逐字节等价于改前的
+    // `?`（旧 `connect_servers` 直接回 `String`）。
+    let toolsets = crate::mcp::registry::connect_servers(&servers)
+        .await
+        .map_err(|e| e.to_string())?;
     let policy = Arc::new(TierPolicy::new(settings.profile, settings.regions.clone()));
     // 审批模块只拿它真正需要的两项能力（Task 2）：待批表 + 发事件。
     let hitl = Arc::new(HitlHandler::new(

@@ -24,6 +24,7 @@ use crate::adk::tool::mcp::{
     McpToolset, rmcp::transport::TokioChildProcess,
 };
 use crate::adk::tool::{SimpleToolContext, Toolset};
+use crate::mcp::Error;
 use crate::mcp::config::{ServerConfig, Transport, overlap_report};
 
 /// Connect every configured server, one named toolset each.
@@ -33,7 +34,7 @@ use crate::mcp::config::{ServerConfig, Transport, overlap_report};
 /// whole startup with an actionable message.
 pub async fn connect_servers(
     servers: &[ServerConfig],
-) -> Result<Vec<McpToolset<AdkClientHandler>>, String> {
+) -> Result<Vec<McpToolset<AdkClientHandler>>, Error> {
     let mut toolsets: Vec<McpToolset<AdkClientHandler>> = Vec::new();
     for server in servers {
         match &server.transport {
@@ -42,19 +43,23 @@ pub async fn connect_servers(
                 let mut command = tokio::process::Command::new(&cmd[0]);
                 command.args(&cmd[1..]);
                 command.envs(&server.env);
-                let transport = TokioChildProcess::new(command)
-                    .map_err(|e| format!("server {}: 拉起子进程失败: {e}", server.name))?;
+                let transport = TokioChildProcess::new(command).map_err(|source| Error::Spawn {
+                    name: server.name.clone(),
+                    source,
+                })?;
                 let client = AdkClientHandler::new(Arc::new(AutoDeclineElicitationHandler))
                     .serve_with_lifecycle(transport, ClientLifecycleMode::Initialize)
                     .await
-                    .map_err(|e| format!("server {}: 连接失败: {e}", server.name))?;
+                    .map_err(|source| Error::Connect {
+                        name: server.name.clone(),
+                        reason: source.to_string(),
+                    })?;
                 toolsets.push(McpToolset::new(client).with_name(server.name.clone()));
             }
             Transport::StreamableHttp => {
-                return Err(format!(
-                    "server {}: streamable_http 传输当前不可用（mcp-http feature 离线无法解析），请改用 stdio 配置同一 broker",
-                    server.name
-                ));
+                return Err(Error::HttpUnsupported {
+                    name: server.name.clone(),
+                });
             }
         }
     }
@@ -70,14 +75,17 @@ pub async fn connect_servers(
 }
 
 /// Build `server → tools` map and reject startup on cross-server overlap.
-async fn check_overlap(toolsets: &[McpToolset<AdkClientHandler>]) -> Result<(), String> {
+async fn check_overlap(toolsets: &[McpToolset<AdkClientHandler>]) -> Result<(), Error> {
     let ctx = Arc::new(SimpleToolContext::new("connect_servers"));
     let mut per_server: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for ts in toolsets {
         let tools = ts
             .tools(ctx.clone())
             .await
-            .map_err(|e| format!("server {}: 工具列表获取失败: {e}", ts.name()))?;
+            .map_err(|source| Error::ToolList {
+                name: ts.name().to_string(),
+                reason: source.to_string(),
+            })?;
         per_server.insert(
             ts.name().to_string(),
             tools.iter().map(|t| t.name().to_string()).collect(),
@@ -97,11 +105,10 @@ async fn check_overlap(toolsets: &[McpToolset<AdkClientHandler>]) -> Result<(), 
             }
         }
     }
-    Err(format!(
-        "工具 [{}] 被多个 server 暴露（{}），已拒绝启动。同一 broker 只需配一个 transport。",
-        tools.join(", "),
-        servers.join(", ")
-    ))
+    Err(Error::Overlap {
+        tools: tools.join(", "),
+        servers: servers.join(", "),
+    })
 }
 
 /// Close every toolset, tolerating individual failures (shutdown path).
