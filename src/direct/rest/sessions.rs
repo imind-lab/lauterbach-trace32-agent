@@ -462,3 +462,6 @@ pub fn empty_list() -> (u16, Value) {
 
 #[cfg(test)]
 mod tests;
+// F13 的测试拆在独立文件（500 行门禁，`tests/source_size.rs`）。
+#[cfg(test)]
+mod session_model_f13;

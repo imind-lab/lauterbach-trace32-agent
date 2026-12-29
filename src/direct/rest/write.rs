@@ -35,15 +35,38 @@ pub fn default_model_if_unconfigured(core: &Core, pid: &str, mid: &str) {
 }
 
 /// 会话选择的真实模型若尚未配置全局默认，落盘为默认。
+///
+/// F14：provider 必须真实存在才落盘 —— 与兄弟写路径（`provider_model_add` /
+/// `auth_set` / `auth_remove`）同一道门。改前不查：`{"providerID":"../evil",
+/// "modelID":"x"}` 会把 `"model": "../evil/x"` 写进 `config.json` 当**全局**
+/// 默认（config 损坏 + 静默错模型，**不是**路径穿越 —— `provider_id` 只进
+/// config-map key 与 LLM 请求字段，从不进 `Path::join`）。`model_settings_from_config`
+/// 按 `/` 切出 provider `..`，`providers.get("..")` 是 None，baseURL/apiKey
+/// 落回 env 缺省而 `model_configured()` 为真 —— 后端为一个不存在的模型建好
+/// 客户端，损坏的默认活过每次重启并被 `GET /config` 回显。
 pub fn persist_default_if_unconfigured(core: &Core, model: &Value) {
     let pid = model
         .get("providerID")
         .and_then(Value::as_str)
         .unwrap_or("");
     let mid = model.get("modelID").and_then(Value::as_str).unwrap_or("");
-    if !pid.is_empty() && !mid.is_empty() && pid != PROVIDER_ID {
-        default_model_if_unconfigured(core, pid, mid);
+    if pid.is_empty() || mid.is_empty() || pid == PROVIDER_ID {
+        return;
     }
+    if !valid_provider_id(pid) || !provider_configured(core, pid) {
+        eprintln!("[direct] 拒绝落盘默认模型：provider '{pid}' 不存在");
+        return;
+    }
+    default_model_if_unconfigured(core, pid, mid);
+}
+
+/// config.json 的 `provider` 段里是否有这个 id（F14 的存在性门）。
+fn provider_configured(core: &Core, pid: &str) -> bool {
+    let settings = core.settings();
+    load_config_json(&settings.home)
+        .get("provider")
+        .and_then(Value::as_object)
+        .is_some_and(|p| p.contains_key(pid))
 }
 
 /// `PUT /provider/{pid}/models/{mid}` — `/models` 弹窗 Add model。
@@ -298,3 +321,6 @@ pub fn auth_remove(core: &Core, pid_raw: &str) -> (u16, Value) {
         Err(e) => (500, json!({ "error": e.to_string() })),
     }
 }
+
+#[cfg(test)]
+mod tests_f14;
