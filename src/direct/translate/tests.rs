@@ -128,6 +128,71 @@ async fn partstream_merge_rules() {
     );
 }
 
+// 1b) F11：合并路径不得丢 `error` 标记。模型流中途 500 时，`turn.rs` 的错误
+//     part 带 `error: true`；若它前面已有普通 text part，相邻合并会把错误文本
+//     并进前块 —— 改前合并分支只写 `text`，`error` 标记随之消失，TUI 把错误
+//     渲染成普通助手文本（无重试按钮、无错误着色）。两种形态都必须保住：
+//     (a) 文本 part 之后跟错误 part（无前驱可合并 → 独立 part，error 保留）；
+//     (b) 两个 text part 先合并、错误随后到达并进同一块 —— error 不得消失。
+#[tokio::test]
+async fn partstream_merge_keeps_error_flag() {
+    // (a) 错误 part 前没有可合并的 text（占位已退役）→ 独立 part 带 error。
+    let parts_a = Arc::new(Mutex::new(Vec::new()));
+    let (log_a, publish_a) = recorder();
+    let mut s = stream("ma", parts_a.clone(), publish_a);
+    let mut err = s.new_part("text");
+    err["text"] = json!("\n[agent 错误] boom");
+    err["error"] = json!(true);
+    s.add(err).await;
+    {
+        let parts = parts_a.lock().unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["error"], true, "错误 part 必须保留 error 标记");
+    }
+    let saw_err = {
+        let log = log_a.lock().unwrap();
+        log.iter()
+            .any(|(t, d)| t == "message.part.updated" && d["part"]["error"] == true)
+    };
+    assert!(saw_err, "error 标记必须随 message.part.updated 发布");
+
+    // (b) 两段 text 先合并，错误随后并进同一块 → error 标记不得在合并中丢失。
+    //     锁不跨 await（与 `partstream_merge_rules` 同款写法）：断言用的值先
+    //     拷出锁作用域，再 `.await`。
+    let parts = Arc::new(Mutex::new(Vec::new()));
+    let (log, publish) = recorder();
+    let mut s = stream("mb", parts.clone(), publish);
+    s.add(json!({"id":"p1","type":"text","text":"前半段"}))
+        .await;
+    s.add(json!({"id":"p2","type":"text","text":"后半段"}))
+        .await;
+    let merged = { parts.lock().unwrap().clone() };
+    assert_eq!(merged.len(), 1, "相邻 text 必须已合并");
+    assert_eq!(merged[0]["text"], "前半段后半段");
+    let mut err = s.new_part("text");
+    err["text"] = json!("\n[agent 错误] model 500");
+    err["error"] = json!(true);
+    s.add(err).await;
+    let merged = { parts.lock().unwrap().clone() };
+    assert_eq!(merged.len(), 1, "错误文本必须并进同一块（合并语义不变）");
+    let p = &merged[0];
+    assert_eq!(p["text"], "前半段后半段\n[agent 错误] model 500");
+    assert_eq!(
+        p["error"], true,
+        "F11：合并路径丢掉 error 标记 = 错误渲染成普通文本（改前红）"
+    );
+    let log = log.lock().unwrap();
+    assert!(
+        log.iter().any(|(t, d)| {
+            t == "message.part.updated"
+                && d["part"]["id"] == "p1"
+                && d["part"]["error"] == true
+                && d["part"]["text"].as_str().unwrap().contains("[agent 错误]")
+        }),
+        "合并后的错误块必须以 error: true 发布"
+    );
+}
+
 // 2) 占位：首个真实内容到达 → parts 里移除占位 + 发布 text="" ignored=true 副本
 #[tokio::test]
 async fn placeholder_cleared_on_first_content() {

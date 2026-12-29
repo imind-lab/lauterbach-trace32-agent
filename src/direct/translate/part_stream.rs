@@ -193,6 +193,15 @@ impl PartStream {
                 let text = part.get("text").and_then(Value::as_str).unwrap_or("");
                 let prev_text = last.get("text").and_then(Value::as_str).unwrap_or("");
                 last["text"] = json!(format!("{prev_text}{text}"));
+                // F11: the error flag must survive the merge. `turn.rs` marks
+                // a mid-stream model error with `error: true` on its part;
+                // dropping it here rendered the error as ordinary assistant
+                // prose (no retry button, no error colouring). Only an
+                // incoming flag is propagated — the stored part never gains
+                // an `error` key on its own.
+                if part.get("error").is_some_and(|e| !e.is_null()) {
+                    last["error"] = part["error"].clone();
+                }
                 if !last.get("time").is_some_and(Value::is_object) {
                     last["time"] = json!({});
                 }

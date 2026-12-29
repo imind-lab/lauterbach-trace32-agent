@@ -173,6 +173,16 @@ async fn error_text_stream_error_is_byte_frozen() {
 
 /// 模型流中途错误 → `\n[agent 错误] {err}` part（`error: true`）+ 收口契约。
 /// 这是 `tests/e2e_m3.rs` 场景 5（provider HTTP 500）的进程内版本。
+///
+/// **纠正（2026-12-29 评审波 group 2 / F11）**：这条测试原先断言
+/// `part_of(&bad).get("error").is_none()`，注释称之为「改前既有行为」。那是
+/// 把 bug 钉成了规格：`PartStream::add` 的相邻合并分支只写 `last["text"]`，
+/// `turn.rs` 设在错误 part 上的 `error: true` 在错误文本与前文合并进同一
+/// part 时被丢掉 —— 模型流中途 500 于是渲染成普通助手文本（无重试按钮、
+/// 无错误着色），`finish_contract` 也不带任何错误态。合并路径现已传播
+/// `error` 标记（`translate/part_stream.rs`），本测试随之改为断言
+/// `error == true`。`tests/e2e_m3.rs` 场景 5 一直断言 `error == true`（那条
+/// 回合错误是第一个 part、没有可合并前驱，所以改前也过）—— 两条现在一致。
 #[tokio::test]
 async fn stream_error_marks_part_and_finishes() {
     let (_dir, core, mut frames) = tmp("err", cfg_with_mcp(empty_mcp()), empty_mcp());
@@ -188,14 +198,8 @@ async fn stream_error_marks_part_and_finishes() {
         .with_error_at(1);
     run_turn(Arc::new(rt), core.clone(), sid.to_string(), "hi".into()).await;
 
-    // **合并语义（改前既有，非本次引入）**：`PartStream::add` 对相邻 text
-    // part 就地合并，而合并分支只写 `text`、不写 `error`
-    // （`translate/mod.rs:314` 的 `last["text"] = ..`）。所以错误文本与前文
-    // 合并进同一个 part 时，`error: true` 标记会丢。
-    // `tests/e2e_m3.rs` 场景 5 断言得到 `error == true`，是因为那条回合里错误
-    // 是**第一个** part（没有可合并的前驱）。这条单测按真实行为断言，并把它
-    // 钉住：将来若有人修合并路径的 error 丢失，这条会红，是显式的行为变更
-    // 记录点。
+    // 错误文本与前文合并进同一个 part（相邻 text 合并语义），而 `error: true`
+    // 必须随合并存活（F11 修复点）。
     let bad = frames
         .wait_for(
             |f| {
@@ -211,9 +215,10 @@ async fn stream_error_marks_part_and_finishes() {
         text.contains("\n[agent 错误] model.internal: 模型流中途错误"),
         "错误文本逐字节（前导换行 + adk Display 形状）：{text:?}"
     );
-    assert!(
-        part_of(&bad).get("error").is_none(),
-        "合并路径丢掉 error 标记（改前既有行为，见上方注释）"
+    assert_eq!(
+        part_of(&bad).get("error"),
+        Some(&json!(true)),
+        "合并进前文的错误 part 必须保留 error 标记（F11：改前合并分支只写 text，标记被丢）"
     );
 
     frames
